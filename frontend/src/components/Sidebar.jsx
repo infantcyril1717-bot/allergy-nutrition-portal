@@ -2,7 +2,17 @@ import { useEffect } from 'react'
 import { Icon } from './Icons'
 import './Sidebar.css'
 
-export function Sidebar({ navItems, activePage, onSelectPage, isOpen, onClose, assignedDietitian }) {
+export function Sidebar({
+  navItems,
+  activePage,
+  onSelectPage,
+  isOpen,
+  onClose,
+  careTitle,
+  careName,
+  careMeta,
+  onLogout,
+}) {
   useEffect(() => {
     if (!isOpen) return
 
@@ -71,10 +81,16 @@ export function Sidebar({ navItems, activePage, onSelectPage, isOpen, onClose, a
 
         <div className="sidebar__footer">
           <div className="sidebar__care-card">
-            <span className="sidebar__care-tag">Care Team</span>
-            <p className="sidebar__care-name">{assignedDietitian}</p>
-            <p className="sidebar__care-meta">Next review · 20 Dec 2026</p>
+            <span className="sidebar__care-tag">{careTitle}</span>
+            <p className="sidebar__care-name">{careName}</p>
+            <p className="sidebar__care-meta">{careMeta}</p>
           </div>
+          {onLogout && (
+            <button type="button" className="btn btn--secondary sidebar__logout" onClick={onLogout}>
+              <Icon name="logOut" size={16} />
+              Sign Out
+            </button>
+          )}
         </div>
       </aside>
     </>

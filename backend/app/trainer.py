@@ -1,0 +1,337 @@
+"""Trainer / Professional Review endpoints with strict assignment-based access control."""
+from datetime import date, datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .database import get_db
+from .models import Allergy, FoodLog, MealPlan, ReviewAudit, TrainerAssignment, User
+from .schemas import (
+    AllergyResponse,
+    AssignClientRequest,
+    FoodLogResponse,
+    MealPlanResponse,
+    NutritionTargetsUpdate,
+    ReviewAuditResponse,
+    TrainerReviewActionRequest,
+)
+from .services import (
+    add_audit,
+    apply_daily_targets,
+    build_nutrition_summary,
+    ensure_trainer_assigned,
+    get_or_create_profile,
+    mark_plans_stale,
+    require_trainer,
+    serialize_meal_plan,
+    serialize_profile,
+)
+
+router = APIRouter(prefix="/trainer", tags=["Trainer / Professional Review"])
+
+
+@router.get("/clients")
+def list_assigned_clients(
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    assignments = db.scalars(
+        select(TrainerAssignment)
+        .where(TrainerAssignment.trainer_id == current_user.id)
+        .order_by(TrainerAssignment.assigned_at.desc())
+    ).all()
+
+    results = []
+    today = date.today()
+    for a in assignments:
+        client = db.get(User, a.client_id)
+        if not client:
+            continue
+        profile = get_or_create_profile(db, client.id)
+        allergy_keys = list(
+            db.scalars(select(Allergy.allergen_key).where(Allergy.client_id == client.id)).all()
+        )
+        pending_count = len(
+            db.scalars(
+                select(MealPlan.id).where(
+                    MealPlan.client_id == client.id,
+                    MealPlan.review_status == "Pending Review",
+                )
+            ).all()
+        )
+        today_logs = db.scalars(
+            select(FoodLog).where(FoodLog.client_id == client.id, FoodLog.log_date == today)
+        ).all()
+        today_kcal = round(sum(float(r.kcal or 0.0) for r in today_logs if r.nutrition_verified), 1)
+        results.append({
+            "id": client.id,
+            "name": client.name,
+            "email": client.email,
+            "diet": profile.diet,
+            "allergies_declared": profile.allergies_declared,
+            "allergies": sorted(allergy_keys),
+            "pending_reviews_count": pending_count,
+            "today_calories": today_kcal,
+            "today_entries_count": len(today_logs),
+            "assigned_at": a.assigned_at,
+            "notes": a.notes,
+        })
+    return results
+
+
+@router.post("/assignments", status_code=status.HTTP_201_CREATED)
+def assign_client_by_email(
+    payload: AssignClientRequest,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    email = payload.client_email.strip().lower()
+    client = db.scalar(select(User).where(User.email == email, User.role == "client"))
+    if not client:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client account not found")
+
+    existing = db.scalar(select(TrainerAssignment).where(TrainerAssignment.client_id == client.id))
+    if existing:
+        if existing.trainer_id == current_user.id:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Client is already assigned to you")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Client is already assigned to another trainer",
+        )
+
+    assignment = TrainerAssignment(
+        trainer_id=current_user.id,
+        client_id=client.id,
+        notes=payload.notes.strip() if payload.notes else None,
+    )
+    db.add(assignment)
+    db.commit()
+    db.refresh(assignment)
+    return {
+        "assignment_id": assignment.id,
+        "client_id": client.id,
+        "client_name": client.name,
+        "client_email": client.email,
+        "assigned_at": assignment.assigned_at,
+    }
+
+
+@router.delete("/assignments/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
+def unassign_client(
+    client_id: int,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_trainer_assigned(db, current_user.id, client_id)
+    db.delete(assignment)
+    db.commit()
+    return None
+
+
+@router.get("/clients/{client_id}")
+def get_assigned_client_detail(
+    client_id: int,
+    target_date: Optional[date] = Query(default=None, alias="date"),
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    client = db.get(User, client_id)
+    if not client:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
+
+    d = target_date or date.today()
+    allergies = db.scalars(
+        select(Allergy)
+        .where(Allergy.client_id == client_id)
+        .order_by(Allergy.severity.desc(), Allergy.allergen_key.asc())
+    ).all()
+    plans = db.scalars(
+        select(MealPlan)
+        .where(MealPlan.client_id == client_id)
+        .order_by(MealPlan.created_at.desc(), MealPlan.id.desc())
+    ).all()
+    food_logs = db.scalars(
+        select(FoodLog)
+        .where(FoodLog.client_id == client_id, FoodLog.log_date == d)
+        .order_by(FoodLog.consumed_at.asc(), FoodLog.id.asc())
+    ).all()
+
+    return {
+        "profile": serialize_profile(db, client),
+        "allergies": [AllergyResponse.model_validate(a) for a in allergies],
+        "nutrition_summary": build_nutrition_summary(db, client_id, d),
+        "food_logs": [FoodLogResponse.model_validate(f) for f in food_logs],
+        "meal_plans": [serialize_meal_plan(db, p) for p in plans],
+    }
+
+
+@router.get("/clients/{client_id}/allergies", response_model=list[AllergyResponse])
+def get_client_allergies(
+    client_id: int,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    return list(
+        db.scalars(
+            select(Allergy)
+            .where(Allergy.client_id == client_id)
+            .order_by(Allergy.severity.desc(), Allergy.allergen_key.asc())
+        ).all()
+    )
+
+
+@router.get("/clients/{client_id}/food-logs", response_model=list[FoodLogResponse])
+def get_client_food_logs(
+    client_id: int,
+    log_date: Optional[date] = Query(default=None, alias="date"),
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    stmt = select(FoodLog).where(FoodLog.client_id == client_id)
+    if log_date is not None:
+        stmt = stmt.where(FoodLog.log_date == log_date)
+    stmt = stmt.order_by(FoodLog.log_date.desc(), FoodLog.consumed_at.asc(), FoodLog.id.asc())
+    return list(db.scalars(stmt).all())
+
+
+@router.get("/clients/{client_id}/nutrition-summary")
+def get_client_nutrition_summary(
+    client_id: int,
+    target_date: Optional[date] = Query(default=None, alias="date"),
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    return build_nutrition_summary(db, client_id, target_date or date.today())
+
+
+@router.put("/clients/{client_id}/targets")
+def set_client_professional_targets(
+    client_id: int,
+    payload: NutritionTargetsUpdate,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    client = db.get(User, client_id)
+    if not client:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
+
+    profile = get_or_create_profile(db, client.id)
+    apply_daily_targets(profile, payload, actor=current_user)
+    stale_count = mark_plans_stale(
+        db, client.id, "Trainer updated professional nutrition bounds; regenerate and re-review plans."
+    )
+    db.commit()
+    return {
+        "profile": serialize_profile(db, client),
+        "stale_plans_flagged": stale_count,
+    }
+
+
+@router.get("/reviews", response_model=list[MealPlanResponse])
+def list_assigned_client_reviews(
+    review_status: Optional[str] = Query(default=None, alias="status"),
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    assigned_client_ids = list(
+        db.scalars(
+            select(TrainerAssignment.client_id).where(
+                TrainerAssignment.trainer_id == current_user.id
+            )
+        ).all()
+    )
+    if not assigned_client_ids:
+        return []
+
+    stmt = select(MealPlan).where(MealPlan.client_id.in_(assigned_client_ids))
+    if review_status:
+        stmt = stmt.where(MealPlan.review_status == review_status)
+    stmt = stmt.order_by(MealPlan.updated_at.desc(), MealPlan.id.desc())
+    plans = db.scalars(stmt).all()
+    return [serialize_meal_plan(db, p) for p in plans]
+
+
+@router.post("/plans/{plan_id}/review", response_model=MealPlanResponse)
+def review_meal_plan(
+    plan_id: int,
+    payload: TrainerReviewActionRequest,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    plan = db.get(MealPlan, plan_id)
+    if not plan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
+    ensure_trainer_assigned(db, current_user.id, plan.client_id)
+
+    action_to_status = {
+        "approve": "Approved",
+        "reject": "Rejected",
+        "request_revision": "Needs Revision",
+    }
+    new_status = action_to_status[payload.action]
+
+    if payload.action == "approve":
+        if plan.engine_status != "CANDIDATE_GENERATED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot approve a plan that was blocked or had no eligible candidate generated.",
+            )
+        if plan.is_stale:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot approve a stale plan. Ask the client to regenerate with updated data.",
+            )
+        if plan.normalized_allergies:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot approve unverified plan for a client with declared allergies.",
+            )
+
+    prev = plan.review_status
+    plan.review_status = new_status
+    plan.reviewer_id = current_user.id
+    plan.reviewer_comment = payload.comment.strip()
+    plan.reviewed_at = datetime.now(timezone.utc)
+
+    add_audit(
+        db,
+        meal_plan_id=plan.id,
+        actor=current_user,
+        action=payload.action,
+        previous_status=prev,
+        new_status=new_status,
+        comment=plan.reviewer_comment,
+        details={
+            "engine_status": plan.engine_status,
+            "normalized_allergies": plan.normalized_allergies,
+        },
+    )
+    db.commit()
+    db.refresh(plan)
+    return serialize_meal_plan(db, plan)
+
+
+@router.get("/plans/{plan_id}/audit", response_model=list[ReviewAuditResponse])
+def get_trainer_plan_audit(
+    plan_id: int,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    plan = db.get(MealPlan, plan_id)
+    if not plan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
+    ensure_trainer_assigned(db, current_user.id, plan.client_id)
+    return list(
+        db.scalars(
+            select(ReviewAudit)
+            .where(ReviewAudit.meal_plan_id == plan.id)
+            .order_by(ReviewAudit.created_at.asc(), ReviewAudit.id.asc())
+        ).all()
+    )
