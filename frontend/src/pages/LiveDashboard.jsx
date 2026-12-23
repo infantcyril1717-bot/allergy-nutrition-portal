@@ -4,6 +4,9 @@ import { Icon } from '../components/Icons'
 import { SummaryCard } from '../components/SummaryCard'
 import { useAuth } from '../context/AuthContext'
 import { engineBadgeClass, formatBound, reviewBadgeClass, todayISO } from '../utils/formatters'
+import '../components/NutritionOverview.css'
+import '../components/AllergyWarnings.css'
+import '../components/RecentMealPlans.css'
 import './Dashboard.css'
 
 export function LiveDashboard({ onNavigate, refreshKey }) {
