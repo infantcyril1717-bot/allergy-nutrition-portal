@@ -4,6 +4,7 @@ import { Icon } from '../components/Icons'
 import { useAuth } from '../context/AuthContext'
 import {
   engineBadgeClass,
+  formatBound,
   formatDateTime,
   getInitials,
   reviewBadgeClass,
@@ -26,20 +27,24 @@ export function LiveProfilePage({ onDataChange }) {
     preferences: (profile?.preferences || []).join(', '),
   }))
 
-  const [targets, setTargets] = useState(() => ({
-    kcal_min: profile?.daily_bounds?.kcal?.min ?? '',
-    kcal_max: profile?.daily_bounds?.kcal?.max ?? '',
-    protein_min: profile?.daily_bounds?.protein_g?.min ?? '',
-    protein_max: profile?.daily_bounds?.protein_g?.max ?? '',
-    carbs_min: profile?.daily_bounds?.carbs_g?.min ?? '',
-    carbs_max: profile?.daily_bounds?.carbs_g?.max ?? '',
-    fat_min: profile?.daily_bounds?.fat_g?.min ?? '',
-    fat_max: profile?.daily_bounds?.fat_g?.max ?? '',
-  }))
-
+  const [boundHistory, setBoundHistory] = useState([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
+
+  useEffect(() => {
+    if (!isClient) return
+    let active = true
+    api
+      .getTargetsHistory()
+      .then((rows) => {
+        if (active) setBoundHistory(rows || [])
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [isClient, profile?.targets_version])
 
   const handleSaveProfile = async (event) => {
     event.preventDefault()
@@ -66,36 +71,6 @@ export function LiveProfilePage({ onDataChange }) {
       setSuccess('Profile updated.')
     } catch (err) {
       setError(err.message || 'Failed to update profile.')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const handleSaveTargets = async (event) => {
-    event.preventDefault()
-    setError('')
-    setSuccess('')
-    const buildBound = (minStr, maxStr) => {
-      if (minStr === '' && maxStr === '') return null
-      const obj = {}
-      if (minStr !== '') obj.min = Number(minStr)
-      if (maxStr !== '') obj.max = Number(maxStr)
-      return obj
-    }
-    const payload = {
-      kcal: buildBound(targets.kcal_min, targets.kcal_max),
-      protein_g: buildBound(targets.protein_min, targets.protein_max),
-      carbs_g: buildBound(targets.carbs_min, targets.carbs_max),
-      fat_g: buildBound(targets.fat_min, targets.fat_max),
-    }
-    setSaving(true)
-    try {
-      await api.updateTargets(payload)
-      await refreshProfile()
-      if (onDataChange) onDataChange()
-      setSuccess('Daily nutrition bounds saved. Any previous meal plans were marked stale for safety.')
-    } catch (err) {
-      setError(err.message || 'Failed to update nutrition targets.')
     } finally {
       setSaving(false)
     }
@@ -202,35 +177,79 @@ export function LiveProfilePage({ onDataChange }) {
             </section>
 
             <section className="card info-card">
-              <h3 className="info-card__title">Daily Nutrition Bounds</h3>
-              <p className="form-hint">
-                Used directly as <code>daily_bounds</code> in the AI/ML engine. No clinical defaults are invented automatically.
-                {profile?.targets_source && (
-                  <> Current source: <strong>{profile.targets_source}</strong>.</>
+              <div className="review-card__top">
+                <h3 className="info-card__title">Daily Nutrition Bounds (Read-Only)</h3>
+                {profile?.targets_version && (
+                  <span className="badge badge--safe">Version {profile.targets_version}</span>
                 )}
+              </div>
+              <p className="form-hint">
+                Configured exclusively by your assigned trainer and used directly as{' '}
+                <code>daily_bounds</code> in the AI/ML engine. No clinical values are invented automatically.
               </p>
-              <form className="form-stack" onSubmit={handleSaveTargets}>
-                {[
-                  { label: 'Calories (kcal)', minKey: 'kcal_min', maxKey: 'kcal_max' },
-                  { label: 'Protein (g)', minKey: 'protein_min', maxKey: 'protein_max' },
-                  { label: 'Carbs (g)', minKey: 'carbs_min', maxKey: 'carbs_max' },
-                  { label: 'Fat (g)', minKey: 'fat_min', maxKey: 'fat_max' },
-                ].map((row) => (
-                  <div key={row.label} className="form-grid">
-                    <div className="form-field">
-                      <label className="form-label">{row.label} Min</label>
-                      <input type="number" step="0.1" min="0" className="form-input" value={targets[row.minKey]} onChange={(e) => setTargets((t) => ({ ...t, [row.minKey]: e.target.value }))} />
-                    </div>
-                    <div className="form-field">
-                      <label className="form-label">{row.label} Max</label>
-                      <input type="number" step="0.1" min="0" className="form-input" value={targets[row.maxKey]} onChange={(e) => setTargets((t) => ({ ...t, [row.maxKey]: e.target.value }))} />
-                    </div>
+              {profile?.daily_bounds && Object.keys(profile.daily_bounds).length > 0 ? (
+                <dl className="detail-list">
+                  <div className="detail-list__row">
+                    <dt>Calories</dt>
+                    <dd>{formatBound(profile.daily_bounds.kcal, 'kcal')}</dd>
                   </div>
-                ))}
-                <button type="submit" className="btn btn--primary" disabled={saving}>
-                  Save Daily Bounds
-                </button>
-              </form>
+                  <div className="detail-list__row">
+                    <dt>Protein</dt>
+                    <dd>{formatBound(profile.daily_bounds.protein_g, 'g')}</dd>
+                  </div>
+                  <div className="detail-list__row">
+                    <dt>Carbohydrates</dt>
+                    <dd>{formatBound(profile.daily_bounds.carbs_g, 'g')}</dd>
+                  </div>
+                  <div className="detail-list__row">
+                    <dt>Fat</dt>
+                    <dd>{formatBound(profile.daily_bounds.fat_g, 'g')}</dd>
+                  </div>
+                  <div className="detail-list__row">
+                    <dt>Source / Updated</dt>
+                    <dd>
+                      {profile.targets_source || 'trainer_professional'} ·{' '}
+                      {formatDateTime(profile.targets_updated_at)}
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <div className="banner banner--info">
+                  <span>
+                    No nutrition bounds configured yet. Your assigned trainer must set your daily
+                    bounds before AI/ML meal plans can be generated.
+                  </span>
+                </div>
+              )}
+
+              {boundHistory.length > 0 && (
+                <div>
+                  <h4 className="form-label" style={{ marginBottom: 8 }}>
+                    Bound Version History ({boundHistory.length})
+                  </h4>
+                  <div className="audit-timeline">
+                    {boundHistory.map((entry) => (
+                      <div key={entry.id} className="audit-item">
+                        <span className="audit-item__head">
+                          v{entry.version} — {entry.updated_by_name} ({entry.updated_by_role})
+                        </span>
+                        <span>
+                          {Object.entries(entry.daily_bounds)
+                            .map(([k, v]) => `${k}: ${formatBound(v)}`)
+                            .join(' · ')}
+                        </span>
+                        {entry.note && <span className="form-hint">Note: {entry.note}</span>}
+                        <span className="audit-item__meta">
+                          {formatDateTime(entry.created_at)}
+                          {entry.stale_plans_flagged > 0
+                            ? ` · ${entry.stale_plans_flagged} plan(s) flagged stale`
+                            : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         ) : (

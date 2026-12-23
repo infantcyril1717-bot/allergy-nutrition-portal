@@ -12,6 +12,7 @@ from .models import (
     ClientProfile,
     FoodLog,
     MealPlan,
+    NutritionBoundVersion,
     ReviewAudit,
     TrainerAssignment,
     User,
@@ -123,12 +124,56 @@ def apply_daily_targets(
     profile.targets_updated_at = utcnow()
 
 
+def get_latest_bound_version(db: Session, client_id: int) -> Optional[int]:
+    latest = db.scalar(
+        select(NutritionBoundVersion.version)
+        .where(NutritionBoundVersion.client_id == client_id)
+        .order_by(NutritionBoundVersion.version.desc())
+        .limit(1)
+    )
+    return int(latest) if latest is not None else None
+
+
+def get_bound_version_history(db: Session, client_id: int) -> list[NutritionBoundVersion]:
+    return list(
+        db.scalars(
+            select(NutritionBoundVersion)
+            .where(NutritionBoundVersion.client_id == client_id)
+            .order_by(NutritionBoundVersion.version.desc())
+        ).all()
+    )
+
+
+def record_bound_version(
+    db: Session,
+    *,
+    client_id: int,
+    actor: User,
+    daily_bounds: dict[str, dict[str, float]],
+    note: Optional[str],
+    stale_plans_flagged: int,
+) -> NutritionBoundVersion:
+    current_max = get_latest_bound_version(db, client_id) or 0
+    entry = NutritionBoundVersion(
+        client_id=client_id,
+        version=current_max + 1,
+        daily_bounds=daily_bounds,
+        updated_by_id=actor.id,
+        updated_by_name=actor.name,
+        updated_by_role=actor.role,
+        note=note.strip() if note and note.strip() else None,
+        stale_plans_flagged=stale_plans_flagged,
+    )
+    db.add(entry)
+    return entry
+
+
 def mark_plans_stale(db: Session, client_id: int, reason: str) -> int:
     """Flag non-rejected plans as stale whenever allergies, diet, or bounds change."""
     plans = db.scalars(
         select(MealPlan).where(
             MealPlan.client_id == client_id,
-            MealPlan.review_status.in_(["Draft", "Pending Review", "Approved"]),
+            MealPlan.review_status.in_(["Draft", "Pending Review", "Needs Revision", "Approved"]),
             MealPlan.is_stale.is_(False),
         )
     ).all()
@@ -203,6 +248,7 @@ def serialize_profile(db: Session, user: User) -> ProfileResponse:
         preferences=list(profile.preferences or []),
         recent_meal_ids=list(profile.recent_meal_ids or []),
         daily_bounds=extract_daily_bounds(profile),
+        targets_version=get_latest_bound_version(db, user.id) if user.role == "client" else None,
         targets_source=profile.targets_source,
         targets_updated_at=profile.targets_updated_at,
         assigned_trainer=assigned_trainer,
@@ -315,6 +361,7 @@ def build_nutrition_summary(db: Session, client_id: int, target_date: date) -> d
         "totals": totals,
         "meal_breakdown": meal_breakdown,
         "targets": bounds,
+        "targets_version": get_latest_bound_version(db, client_id),
         "targets_source": profile.targets_source,
         "comparisons": comparisons,
         "weekly_history": weekly_history,
@@ -355,8 +402,7 @@ def build_engine_request(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 "Daily nutrition bounds (calories or macronutrients) must be configured "
-                "before calling the recommendation engine. Set your targets or ask your "
-                "assigned trainer to configure professional bounds."
+                "by your assigned trainer before calling the recommendation engine."
             ),
         )
 

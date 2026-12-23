@@ -55,6 +55,7 @@ class NutritionTargetsUpdate(BaseModel):
     protein_g: Optional[NutritionBound] = None
     carbs_g: Optional[NutritionBound] = None
     fat_g: Optional[NutritionBound] = None
+    note: Optional[str] = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def check_at_least_one(self):
@@ -64,6 +65,21 @@ class NutritionTargetsUpdate(BaseModel):
         if not any(_has_bound(getattr(self, k)) for k in ("kcal", "protein_g", "carbs_g", "fat_g")):
             raise ValueError("Provide at least one nutrition target bound (min or max).")
         return self
+
+
+class NutritionBoundVersionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    client_id: int
+    version: int
+    daily_bounds: dict[str, dict[str, float]]
+    updated_by_id: Optional[int] = None
+    updated_by_name: str
+    updated_by_role: str
+    note: Optional[str] = None
+    stale_plans_flagged: int
+    created_at: datetime
 
 
 class ProfileUpdate(BaseModel):
@@ -105,6 +121,7 @@ class ProfileResponse(BaseModel):
     preferences: list[str]
     recent_meal_ids: list[str]
     daily_bounds: dict[str, dict[str, float]]
+    targets_version: Optional[int] = None
     targets_source: Optional[str] = None
     targets_updated_at: Optional[datetime] = None
     assigned_trainer: Optional[AssignedTrainerInfo] = None

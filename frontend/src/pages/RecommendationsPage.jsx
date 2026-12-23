@@ -375,13 +375,14 @@ export function RecommendationsPage({ onNavigate, onDataChange }) {
             <dt>Daily Nutrition Bounds</dt>
             <dd>
               {hasTargets ? (
-                Object.entries(profile.daily_bounds)
-                  .map(([k, v]) => `${k}: ${formatBound(v)}`)
-                  .join(' · ')
+                <>
+                  {Object.entries(profile.daily_bounds)
+                    .map(([k, v]) => `${k}: ${formatBound(v)}`)
+                    .join(' · ')}
+                  {profile.targets_version ? ` (v${profile.targets_version})` : ''}
+                </>
               ) : (
-                <button type="button" className="btn btn--secondary btn--sm" onClick={() => onNavigate('profile')}>
-                  Set Nutrition Targets
-                </button>
+                <span className="badge badge--warn">Awaiting assigned trainer bounds</span>
               )}
             </dd>
           </div>

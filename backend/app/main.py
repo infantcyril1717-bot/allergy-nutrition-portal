@@ -1,8 +1,9 @@
 ﻿from contextlib import asynccontextmanager
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 from . import models  # noqa: F401 - ensure all SQLAlchemy models are registered
 from .allergies import router as allergies_router
@@ -64,4 +65,17 @@ def home():
 def health_check():
     return {
         "status": "healthy"
+    }
+
+
+@app.get("/health/ready")
+def readiness_check():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    return {
+        "status": "ready",
+        "database": "connected",
     }

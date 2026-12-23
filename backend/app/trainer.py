@@ -13,6 +13,7 @@ from .schemas import (
     AssignClientRequest,
     FoodLogResponse,
     MealPlanResponse,
+    NutritionBoundVersionResponse,
     NutritionTargetsUpdate,
     ReviewAuditResponse,
     TrainerReviewActionRequest,
@@ -22,8 +23,11 @@ from .services import (
     apply_daily_targets,
     build_nutrition_summary,
     ensure_trainer_assigned,
+    extract_daily_bounds,
+    get_bound_version_history,
     get_or_create_profile,
     mark_plans_stale,
+    record_bound_version,
     require_trainer,
     serialize_meal_plan,
     serialize_profile,
@@ -165,6 +169,10 @@ def get_assigned_client_detail(
         "nutrition_summary": build_nutrition_summary(db, client_id, d),
         "food_logs": [FoodLogResponse.model_validate(f) for f in food_logs],
         "meal_plans": [serialize_meal_plan(db, p) for p in plans],
+        "bound_history": [
+            NutritionBoundVersionResponse.model_validate(v)
+            for v in get_bound_version_history(db, client_id)
+        ],
     }
 
 
@@ -224,14 +232,35 @@ def set_client_professional_targets(
 
     profile = get_or_create_profile(db, client.id)
     apply_daily_targets(profile, payload, actor=current_user)
+    new_bounds = extract_daily_bounds(profile)
     stale_count = mark_plans_stale(
         db, client.id, "Trainer updated professional nutrition bounds; regenerate and re-review plans."
     )
+    version_entry = record_bound_version(
+        db,
+        client_id=client.id,
+        actor=current_user,
+        daily_bounds=new_bounds,
+        note=payload.note,
+        stale_plans_flagged=stale_count,
+    )
     db.commit()
+    db.refresh(version_entry)
     return {
         "profile": serialize_profile(db, client),
+        "version_entry": NutritionBoundVersionResponse.model_validate(version_entry),
         "stale_plans_flagged": stale_count,
     }
+
+
+@router.get("/clients/{client_id}/targets/history", response_model=list[NutritionBoundVersionResponse])
+def get_client_targets_history(
+    client_id: int,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    return get_bound_version_history(db, client_id)
 
 
 @router.get("/reviews", response_model=list[MealPlanResponse])

@@ -122,7 +122,7 @@ export const api = {
   // Profile
   getProfile: () => apiRequest('/profile'),
   updateProfile: (data) => apiRequest('/profile', { method: 'PUT', body: data }),
-  updateTargets: (data) => apiRequest('/profile/targets', { method: 'PUT', body: data }),
+  getTargetsHistory: () => apiRequest('/profile/targets/history'),
 
   // Allergies
   getAllergenVocabulary: () => apiRequest('/allergies/vocabulary', { auth: false }),
@@ -166,6 +166,8 @@ export const api = {
     apiRequest(`/trainer/clients/${clientId}${date ? `?date=${encodeURIComponent(date)}` : ''}`),
   setTrainerClientTargets: (clientId, data) =>
     apiRequest(`/trainer/clients/${clientId}/targets`, { method: 'PUT', body: data }),
+  getTrainerClientTargetsHistory: (clientId) =>
+    apiRequest(`/trainer/clients/${clientId}/targets/history`),
   getTrainerReviews: (status) =>
     apiRequest(status && status !== 'All' ? `/trainer/reviews?status=${encodeURIComponent(status)}` : '/trainer/reviews'),
   reviewPlan: (planId, action, comment) =>

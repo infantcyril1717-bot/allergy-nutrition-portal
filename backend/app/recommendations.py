@@ -21,6 +21,7 @@ from .services import (
     add_audit,
     build_engine_request,
     ensure_client_read_access,
+    get_latest_bound_version,
     require_client,
     serialize_meal_plan,
 )
@@ -136,6 +137,8 @@ def generate_recommendation(
             "plans_count": len(result.get("plans", [])),
             "allergies_screened": allergy_keys,
             "catalogue_version": result.get("catalogue_version"),
+            "bounds_version": get_latest_bound_version(db, current_user.id),
+            "daily_bounds": request_payload.get("daily_bounds"),
         },
     )
     db.commit()

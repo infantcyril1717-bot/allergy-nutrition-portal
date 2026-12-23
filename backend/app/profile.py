@@ -1,13 +1,18 @@
 """Profile and nutrition target endpoints."""
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from .auth import get_current_user
 from .database import get_db
 from .models import User
-from .schemas import NutritionTargetsUpdate, ProfileResponse, ProfileUpdate
+from .schemas import (
+    NutritionBoundVersionResponse,
+    NutritionTargetsUpdate,
+    ProfileResponse,
+    ProfileUpdate,
+)
 from .services import (
-    apply_daily_targets,
+    get_bound_version_history,
     get_or_create_profile,
     mark_plans_stale,
     require_client,
@@ -71,11 +76,22 @@ def update_my_profile(
 @router.put("/targets", response_model=ProfileResponse)
 def update_my_targets(
     payload: NutritionTargetsUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Dynamic nutrition bounds are strictly controlled by the client's assigned trainer.
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "Only your assigned trainer can set or update daily nutrition bounds. "
+            "Use PUT /trainer/clients/{client_id}/targets as the assigned trainer."
+        ),
+    )
+
+
+@router.get("/targets/history", response_model=list[NutritionBoundVersionResponse])
+def get_my_targets_history(
     current_user: User = Depends(require_client),
     db: Session = Depends(get_db),
 ):
-    profile = get_or_create_profile(db, current_user.id)
-    apply_daily_targets(profile, payload, actor=current_user)
-    mark_plans_stale(db, current_user.id, "Daily nutrition targets changed; please regenerate and re-review.")
-    db.commit()
-    return serialize_profile(db, current_user)
+    return get_bound_version_history(db, current_user.id)

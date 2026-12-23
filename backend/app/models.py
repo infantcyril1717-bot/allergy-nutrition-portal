@@ -211,6 +211,28 @@ class MealPlan(Base):
     )
 
 
+class NutritionBoundVersion(Base):
+    __tablename__ = "nutrition_bound_versions"
+    __table_args__ = (
+        UniqueConstraint("client_id", "version", name="uq_client_bound_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    client_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    daily_bounds: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_by_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_by_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    updated_by_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stale_plans_flagged: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
 class ReviewAudit(Base):
     __tablename__ = "review_audits"
 

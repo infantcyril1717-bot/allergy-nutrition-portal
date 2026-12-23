@@ -218,19 +218,47 @@ class PortalIntegrationTests(unittest.TestCase):
         )
 
     def test_05_aiml_allergy_blocking_safety(self):
-        headers, _ = self._register_and_login("Allergy Client", "alg_block@test.local")
-        # Add peanut allergy + targets
+        headers, user = self._register_and_login("Allergy Client", "alg_block@test.local")
+        headers_t1 = self._login("trainer1@test.local", "TrainerPass123!")
+        # Add peanut allergy
         self.assertEqual(
             self.client.post(
                 "/allergies", headers=headers, json={"name": "peanut", "severity": "Severe"}
             ).status_code,
             201,
         )
+        # Missing bounds MUST block recommendation generation (400)
+        missing_bounds = self.client.post(
+            "/recommendations/generate", headers=headers, json={"top_k": 3}
+        )
+        self.assertEqual(missing_bounds.status_code, 400)
+        # Client CANNOT set their own bounds (403)
         self.assertEqual(
             self.client.put(
                 "/profile/targets",
                 headers=headers,
                 json={"kcal": {"min": 1650, "max": 1900}, "protein_g": {"min": 65}},
+            ).status_code,
+            403,
+        )
+        # Assign to Trainer 1, who sets synthetic test bounds
+        self.assertEqual(
+            self.client.post(
+                "/trainer/assignments",
+                headers=headers_t1,
+                json={"client_email": "alg_block@test.local"},
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                f"/trainer/clients/{user['id']}/targets",
+                headers=headers_t1,
+                json={
+                    "kcal": {"min": 1650, "max": 1900},
+                    "protein_g": {"min": 65},
+                    "note": "Synthetic test bounds for allergy blocking test",
+                },
             ).status_code,
             200,
         )
@@ -376,6 +404,130 @@ class PortalIntegrationTests(unittest.TestCase):
         )
         stale_check = self.client.get(f"/recommendations/{plan['id']}", headers=headers_c)
         self.assertTrue(stale_check.json()["is_stale"])
+
+    def test_07_dynamic_bounds_permissions_versioning_and_stale_invalidation(self):
+        headers_ca, client_a = self._register_and_login("Bounds Client A", "bounds_a@test.local")
+        headers_cb, client_b = self._register_and_login("Bounds Client B", "bounds_b@test.local")
+        headers_t1 = self._login("trainer1@test.local", "TrainerPass123!")
+        headers_t2 = self._login("trainer2@test.local", "TrainerPass123!")
+
+        # Both confirm zero allergies for synthetic AI/ML draft testing
+        self.assertEqual(self.client.post("/allergies/confirm-none", headers=headers_ca).status_code, 200)
+        self.assertEqual(self.client.post("/allergies/confirm-none", headers=headers_cb).status_code, 200)
+
+        # Assign A to Trainer 1, B to Trainer 2
+        self.assertEqual(
+            self.client.post("/trainer/assignments", headers=headers_t1, json={"client_email": "bounds_a@test.local"}).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post("/trainer/assignments", headers=headers_t2, json={"client_email": "bounds_b@test.local"}).status_code,
+            201,
+        )
+
+        # Missing bounds block recommendation generation
+        self.assertEqual(
+            self.client.post("/recommendations/generate", headers=headers_ca, json={"top_k": 2}).status_code,
+            400,
+        )
+
+        # Client cannot update own bounds
+        self.assertEqual(
+            self.client.put("/profile/targets", headers=headers_ca, json={"kcal": {"min": 1600, "max": 1800}}).status_code,
+            403,
+        )
+
+        # Trainer 2 cannot update or view Trainer 1's client's bounds
+        self.assertEqual(
+            self.client.put(f"/trainer/clients/{client_a['id']}/targets", headers=headers_t2, json={"kcal": {"min": 1500, "max": 1700}}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(f"/trainer/clients/{client_a['id']}/targets/history", headers=headers_t2).status_code,
+            403,
+        )
+
+        # Set independent synthetic v1 bounds for A and B
+        t1_v1 = self.client.put(
+            f"/trainer/clients/{client_a['id']}/targets",
+            headers=headers_t1,
+            json={"kcal": {"min": 1650, "max": 1900}, "protein_g": {"min": 65}, "note": "Synthetic v1"},
+        )
+        self.assertEqual(t1_v1.status_code, 200, t1_v1.text)
+        self.assertEqual(t1_v1.json()["version_entry"]["version"], 1)
+
+        t2_v1 = self.client.put(
+            f"/trainer/clients/{client_b['id']}/targets",
+            headers=headers_t2,
+            json={"kcal": {"min": 1400, "max": 1600}, "note": "Client B v1"},
+        )
+        self.assertEqual(t2_v1.status_code, 200, t2_v1.text)
+        self.assertEqual(t2_v1.json()["version_entry"]["version"], 1)
+
+        # Verify independent bounds per client
+        self.assertEqual(self.client.get("/profile", headers=headers_ca).json()["daily_bounds"]["kcal"]["max"], 1900)
+        self.assertEqual(self.client.get("/profile", headers=headers_cb).json()["daily_bounds"]["kcal"]["max"], 1600)
+
+        # Generate draft for Client A under v1 bounds & submit
+        plan_v1 = self.client.post(
+            "/recommendations/generate",
+            headers=headers_ca,
+            json={"title": "Draft v1", "top_k": 2},
+        )
+        self.assertEqual(plan_v1.status_code, 201, plan_v1.text)
+        p1 = plan_v1.json()
+        self.assertEqual(p1["engine_status"], "CANDIDATE_GENERATED")
+        self.assertEqual(p1["request_snapshot"]["daily_bounds"]["kcal"]["max"], 1900)
+        self.assertEqual(self.client.post(f"/recommendations/{p1['id']}/submit", headers=headers_ca).status_code, 200)
+
+        # Trainer 1 updates Client A to v2 bounds -> MUST preserve v1 & mark v1 draft stale!
+        t1_v2 = self.client.put(
+            f"/trainer/clients/{client_a['id']}/targets",
+            headers=headers_t1,
+            json={"kcal": {"min": 1500, "max": 1750}, "protein_g": {"min": 55}, "note": "Synthetic v2 tighter max"},
+        )
+        self.assertEqual(t1_v2.status_code, 200, t1_v2.text)
+        self.assertEqual(t1_v2.json()["version_entry"]["version"], 2)
+        self.assertEqual(t1_v2.json()["stale_plans_flagged"], 1)
+
+        # Old draft MUST now be stale and cannot be approved
+        old_plan = self.client.get(f"/recommendations/{p1['id']}", headers=headers_ca).json()
+        self.assertTrue(old_plan["is_stale"])
+        self.assertEqual(
+            self.client.post(
+                f"/trainer/plans/{p1['id']}/review",
+                headers=headers_t1,
+                json={"action": "approve", "comment": "Attempt stale approve"},
+            ).status_code,
+            400,
+        )
+
+        # Both client and assigned trainer can inspect immutable v1 + v2 history
+        hist_c = self.client.get("/profile/targets/history", headers=headers_ca).json()
+        hist_t = self.client.get(f"/trainer/clients/{client_a['id']}/targets/history", headers=headers_t1).json()
+        self.assertEqual([h["version"] for h in hist_c], [2, 1])
+        self.assertEqual([h["version"] for h in hist_t], [2, 1])
+        self.assertEqual(hist_c[1]["daily_bounds"]["kcal"]["max"], 1900)
+        self.assertEqual(hist_c[0]["daily_bounds"]["kcal"]["max"], 1750)
+        # Client B bounds untouched
+        self.assertEqual(self.client.get("/profile", headers=headers_cb).json()["daily_bounds"]["kcal"]["max"], 1600)
+
+        # New draft for Client A uses v2 bounds and records bounds_version=2 in audit
+        plan_v2 = self.client.post(
+            "/recommendations/generate",
+            headers=headers_ca,
+            json={"title": "Draft v2", "top_k": 2},
+        )
+        self.assertEqual(plan_v2.status_code, 201, plan_v2.text)
+        p2 = plan_v2.json()
+        self.assertEqual(p2["request_snapshot"]["daily_bounds"]["kcal"]["max"], 1750)
+        self.assertFalse(p2["is_stale"])
+        audit_p2 = self.client.get(f"/recommendations/{p2['id']}/audit", headers=headers_ca).json()
+        self.assertEqual(audit_p2[0]["details"]["bounds_version"], 2)
+        if p2["result_payload"]["plans"]:
+            for opt in p2["result_payload"]["plans"]:
+                self.assertLessEqual(opt["daily_totals"]["kcal"], 1750)
+                self.assertGreaterEqual(opt["daily_totals"]["kcal"], 1500)
 
 
 if __name__ == "__main__":

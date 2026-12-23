@@ -324,6 +324,7 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
     carbs_max: '',
     fat_min: '',
     fat_max: '',
+    note: '',
   })
 
   const loadDetail = useCallback(async (cid, dateStr) => {
@@ -346,6 +347,7 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
         carbs_max: b.carbs_g?.max ?? '',
         fat_min: b.fat_g?.min ?? '',
         fat_max: b.fat_g?.max ?? '',
+        note: '',
       })
     } catch (err) {
       setError(err.message || 'Failed to load client details.')
@@ -390,6 +392,7 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
           carbs_max: b.carbs_g?.max ?? '',
           fat_min: b.fat_g?.min ?? '',
           fat_max: b.fat_g?.max ?? '',
+          note: '',
         })
       })
       .catch((err) => {
@@ -420,8 +423,11 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
         protein_g: buildBound(targets.protein_min, targets.protein_max),
         carbs_g: buildBound(targets.carbs_min, targets.carbs_max),
         fat_g: buildBound(targets.fat_min, targets.fat_max),
+        note: targets.note.trim() || null,
       })
-      setSuccess(`Professional bounds saved. ${res.stale_plans_flagged} existing plan(s) flagged stale.`)
+      setSuccess(
+        `Saved professional bounds v${res.version_entry?.version ?? ''}. ${res.stale_plans_flagged} existing plan(s) flagged stale.`,
+      )
       await loadDetail(selectedClientId, viewDate)
     } catch (err) {
       setError(err.message || 'Failed to save client bounds.')
@@ -508,7 +514,16 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
           </div>
 
           <section className="card info-card">
-            <h2 className="info-card__title">Set Professional Nutrition Bounds</h2>
+            <div className="review-card__top">
+              <h2 className="info-card__title">Set Professional Nutrition Bounds</h2>
+              {detail.profile?.targets_version && (
+                <span className="badge badge--safe">Current: v{detail.profile.targets_version}</span>
+              )}
+            </div>
+            <p className="form-hint">
+              Every update appends a new immutable version and flags previous plans as stale so they
+              cannot remain approved under outdated limits.
+            </p>
             <form className="form-stack" onSubmit={handleSaveTargets}>
               <div className="form-grid form-grid--4">
                 <div className="form-field"><label className="form-label">Kcal Min</label><input type="number" step="0.1" className="form-input" value={targets.kcal_min} onChange={(e) => setTargets((t) => ({ ...t, kcal_min: e.target.value }))} /></div>
@@ -520,10 +535,50 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
                 <div className="form-field"><label className="form-label">Fat Min (g)</label><input type="number" step="0.1" className="form-input" value={targets.fat_min} onChange={(e) => setTargets((t) => ({ ...t, fat_min: e.target.value }))} /></div>
                 <div className="form-field"><label className="form-label">Fat Max (g)</label><input type="number" step="0.1" className="form-input" value={targets.fat_max} onChange={(e) => setTargets((t) => ({ ...t, fat_max: e.target.value }))} /></div>
               </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="bound-change-note">Update Note (optional)</label>
+                <input
+                  id="bound-change-note"
+                  type="text"
+                  className="form-input"
+                  placeholder="Reason for setting or updating professional bounds..."
+                  value={targets.note}
+                  onChange={(e) => setTargets((t) => ({ ...t, note: e.target.value }))}
+                />
+              </div>
               <div>
                 <button type="submit" className="btn btn--primary">Save Professional Bounds</button>
               </div>
             </form>
+
+            {detail.bound_history?.length > 0 && (
+              <div style={{ marginTop: 10 }}>
+                <h3 className="form-label" style={{ marginBottom: 8 }}>
+                  Bound Version History ({detail.bound_history.length})
+                </h3>
+                <div className="audit-timeline">
+                  {detail.bound_history.map((entry) => (
+                    <div key={entry.id} className="audit-item">
+                      <span className="audit-item__head">
+                        v{entry.version} — {entry.updated_by_name}
+                      </span>
+                      <span>
+                        {Object.entries(entry.daily_bounds)
+                          .map(([k, v]) => `${k}: ${formatBound(v)}`)
+                          .join(' · ')}
+                      </span>
+                      {entry.note && <span className="form-hint">Note: {entry.note}</span>}
+                      <span className="audit-item__meta">
+                        {formatDateTime(entry.created_at)}
+                        {entry.stale_plans_flagged > 0
+                          ? ` · ${entry.stale_plans_flagged} plan(s) flagged stale`
+                          : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
 
           <section className="card info-card">
