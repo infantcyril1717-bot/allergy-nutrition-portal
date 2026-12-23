@@ -11,7 +11,7 @@ export function resolveApiBaseUrl(rawUrl, isProd = false) {
       !normalized.startsWith('/')
     ) {
       throw new Error(
-        'Invalid VITE_API_URL. Expected an http(s):// URL or a relative path starting with /.',
+        'Invalid VITE_API_BASE_URL. Expected an http(s):// URL or a relative path starting with /.',
       )
     }
     return normalized
@@ -19,7 +19,7 @@ export function resolveApiBaseUrl(rawUrl, isProd = false) {
 
   if (isProd) {
     throw new Error(
-      'VITE_API_URL is required in production builds. Configure VITE_API_URL in your hosting environment (for example, https://your-backend.onrender.com).',
+      'VITE_API_BASE_URL is required in production builds. Configure VITE_API_BASE_URL in your hosting environment (for example, https://allergy-nutrition-portal.onrender.com).',
     )
   }
 
@@ -33,7 +33,9 @@ export function normalizeRequestUrl(baseUrl, path) {
 }
 
 const API_BASE = resolveApiBaseUrl(
-  import.meta.env ? import.meta.env.VITE_API_URL : undefined,
+  import.meta.env
+    ? import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL
+    : undefined,
   Boolean(import.meta.env && import.meta.env.PROD),
 )
 

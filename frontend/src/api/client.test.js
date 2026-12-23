@@ -8,33 +8,33 @@ import {
   resolveApiBaseUrl,
 } from './client.js'
 
-test('development falls back to /api Vite proxy when VITE_API_URL is unset', () => {
+test('development falls back to /api Vite proxy when VITE_API_BASE_URL is unset', () => {
   assert.equal(resolveApiBaseUrl(undefined, false), '/api')
   assert.equal(resolveApiBaseUrl('   ', false), '/api')
 })
 
-test('production uses configured VITE_API_URL and strips trailing slashes', () => {
+test('production uses configured VITE_API_BASE_URL and strips trailing slashes', () => {
   assert.equal(
-    resolveApiBaseUrl('https://nutrisafe-api.onrender.com///', true),
-    'https://nutrisafe-api.onrender.com',
+    resolveApiBaseUrl('https://allergy-nutrition-portal.onrender.com///', true),
+    'https://allergy-nutrition-portal.onrender.com',
   )
   assert.equal(resolveApiBaseUrl('  http://127.0.0.1:8000/  ', true), 'http://127.0.0.1:8000')
 })
 
-test('production throws clearly when VITE_API_URL is missing', () => {
+test('production throws clearly when VITE_API_BASE_URL is missing', () => {
   assert.throws(
     () => resolveApiBaseUrl('', true),
-    /VITE_API_URL is required in production builds/,
+    /VITE_API_BASE_URL is required in production builds/,
   )
   assert.throws(
     () => resolveApiBaseUrl(undefined, true),
-    /VITE_API_URL is required in production builds/,
+    /VITE_API_BASE_URL is required in production builds/,
   )
 })
 
-test('invalid VITE_API_URL scheme is rejected', () => {
-  assert.throws(() => resolveApiBaseUrl('ftp://invalid.example.com', true), /Invalid VITE_API_URL/)
-  assert.throws(() => resolveApiBaseUrl('api.example.com', false), /Invalid VITE_API_URL/)
+test('invalid VITE_API_BASE_URL scheme is rejected', () => {
+  assert.throws(() => resolveApiBaseUrl('ftp://invalid.example.com', true), /Invalid VITE_API_BASE_URL/)
+  assert.throws(() => resolveApiBaseUrl('api.example.com', false), /Invalid VITE_API_BASE_URL/)
 })
 
 test('normalizeRequestUrl avoids duplicate and trailing slashes', () => {
