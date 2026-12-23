@@ -1,5 +1,41 @@
-const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
+export const DEFAULT_REQUEST_TIMEOUT_MS = 75_000
 const TOKEN_STORAGE_KEY = 'nutrisafe_access_token'
+
+export function resolveApiBaseUrl(rawUrl, isProd = false) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  if (trimmed) {
+    const normalized = trimmed.replace(/\/+$/, '')
+    if (
+      !normalized.startsWith('https://') &&
+      !normalized.startsWith('http://') &&
+      !normalized.startsWith('/')
+    ) {
+      throw new Error(
+        'Invalid VITE_API_URL. Expected an http(s):// URL or a relative path starting with /.',
+      )
+    }
+    return normalized
+  }
+
+  if (isProd) {
+    throw new Error(
+      'VITE_API_URL is required in production builds. Configure VITE_API_URL in your hosting environment (for example, https://your-backend.onrender.com).',
+    )
+  }
+
+  return '/api'
+}
+
+export function normalizeRequestUrl(baseUrl, path) {
+  const cleanBase = String(baseUrl || '').replace(/\/+$/, '')
+  const cleanPath = String(path || '').replace(/^\/+/, '')
+  return cleanPath ? `${cleanBase}/${cleanPath}` : cleanBase
+}
+
+const API_BASE = resolveApiBaseUrl(
+  import.meta.env ? import.meta.env.VITE_API_URL : undefined,
+  Boolean(import.meta.env && import.meta.env.PROD),
+)
 
 let onUnauthorizedCallback = null
 
@@ -52,7 +88,15 @@ function extractErrorMessage(payload, fallback) {
 }
 
 export async function apiRequest(path, options = {}) {
-  const { method = 'GET', body, formData, auth = true, headers = {} } = options
+  const {
+    method = 'GET',
+    body,
+    formData,
+    auth = true,
+    headers = {},
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    baseUrl = API_BASE,
+  } = options
   const token = auth ? getStoredToken() : null
 
   const finalHeaders = { ...headers }
@@ -69,11 +113,34 @@ export async function apiRequest(path, options = {}) {
     finalHeaders.Authorization = `Bearer ${token}`
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers: finalHeaders,
-    body: finalBody,
-  })
+  const controller = new AbortController()
+  const timeoutId =
+    timeoutMs > 0 ? globalThis.setTimeout(() => controller.abort(), timeoutMs) : null
+
+  let response
+  try {
+    response = await fetch(normalizeRequestUrl(baseUrl, path), {
+      method,
+      headers: finalHeaders,
+      body: finalBody,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new ApiError(
+        'Request timed out waiting for the server. If the backend is waking up from sleep, please try again in a moment.',
+        408,
+      )
+    }
+    throw new ApiError(
+      'Unable to reach the server. Please check your connection or verify that the backend API is running.',
+      0,
+    )
+  } finally {
+    if (timeoutId !== null) {
+      globalThis.clearTimeout(timeoutId)
+    }
+  }
 
   if (response.status === 204) {
     return null
@@ -96,7 +163,10 @@ export async function apiRequest(path, options = {}) {
     if (response.status === 401 && auth && onUnauthorizedCallback) {
       onUnauthorizedCallback()
     }
-    const fallback = response.status === 401 ? 'Session expired. Please sign in again.' : `Request failed (${response.status})`
+    const fallback =
+      response.status === 401
+        ? 'Session expired. Please sign in again.'
+        : `Request failed (${response.status})`
     throw new ApiError(extractErrorMessage(payload, fallback), response.status, payload)
   }
 

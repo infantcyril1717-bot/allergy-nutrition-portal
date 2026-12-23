@@ -76,7 +76,6 @@ def get_engine_info() -> dict:
     return {
         "engine_source": "https://github.com/ashwinr0924-cpu/AIML_Nutrition_Project",
         "engine_commit": "7ef5e79",
-        "using_path": str(AIML_ROOT),
         "catalogue_version": cat.get("version"),
         "catalogue_synthetic": cat.get("synthetic"),
         "mapped_ingredients_count": len(cat.get("ingredients", {})),

@@ -101,6 +101,21 @@ class PortalIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.get("/allergies").status_code, 401)
         self.assertEqual(self.client.get("/trainer/clients").status_code, 401)
 
+    def test_01b_engine_info_hides_internal_paths(self):
+        import re
+
+        r = self.client.get("/recommendations/engine-info")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertNotIn("using_path", body)
+        self.assertEqual(body.get("catalogue_version"), "USDA-SR-Legacy-2018-04")
+        self.assertEqual(body.get("mapped_ingredients_count"), 19)
+        self.assertEqual(body.get("meal_templates_count"), 17)
+        serialized = str(body).lower()
+        # Reject any Windows drive paths, UNC paths, or common Unix absolute directory prefixes
+        self.assertIsNone(re.search(r"\b[a-z]:[\\/]|\\\\[a-z0-9_.-]+\\", serialized))
+        self.assertIsNone(re.search(r"/(users|home|var|opt|app|etc|tmp)/", serialized))
+
     def test_02_duplicate_registration_and_rbac(self):
         headers_a, user_a = self._register_and_login("Client Alpha", "alpha@test.local")
         dup = self.client.post(
