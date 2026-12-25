@@ -236,7 +236,12 @@ def replace_meal_in_plan(
         previous_status=None,
         new_status="Draft",
         comment=f"Replaced {payload.slot} ({payload.feedback}): {result.get('message')}",
-        details={"source_plan_id": source_plan.id, "replace": replace_spec},
+        details={
+            "source_plan_id": source_plan.id,
+            "replace": replace_spec,
+            "bounds_version": get_latest_bound_version(db, current_user.id),
+            "daily_bounds": request_payload.get("daily_bounds"),
+        },
     )
     db.commit()
     db.refresh(new_plan)

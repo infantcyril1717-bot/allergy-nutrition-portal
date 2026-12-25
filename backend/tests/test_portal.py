@@ -358,12 +358,33 @@ class PortalIntegrationTests(unittest.TestCase):
         self.assertTrue(plan["result_payload"]["review_required"])
 
         # 7. Client replaces one slot via real AI/ML engine
+        orig_meals = plan["result_payload"]["plans"][0]["meals"]
         rep = self.client.post(
             f"/recommendations/{plan['id']}/replace",
             headers=headers_c,
             json={"slot": "lunch", "feedback": "disliked", "plan_index": 0},
         )
         self.assertEqual(rep.status_code, 201, rep.text)
+        rep_plan = rep.json()
+        self.assertEqual(rep_plan["engine_status"], "CANDIDATE_GENERATED")
+        self.assertEqual(rep_plan["result_payload"]["replacement"]["slot"], "lunch")
+        self.assertEqual(rep_plan["result_payload"]["replacement"]["removed"], orig_meals["lunch"])
+        self.assertEqual(rep_plan["result_payload"]["replacement"]["feedback"], "disliked")
+        swapped_meals = rep_plan["result_payload"]["plans"][0]["meals"]
+        # Only lunch changed; breakfast and dinner strictly preserved
+        self.assertNotEqual(swapped_meals["lunch"], orig_meals["lunch"])
+        self.assertEqual(swapped_meals["breakfast"], orig_meals["breakfast"])
+        self.assertEqual(swapped_meals["dinner"], orig_meals["dinner"])
+        # Original plan remained untouched
+        orig_check = self.client.get(f"/recommendations/{plan['id']}", headers=headers_c).json()
+        self.assertEqual(orig_check["result_payload"]["plans"][0]["meals"], orig_meals)
+        # Audit trail recorded replacement metadata + bounds_version
+        rep_audit = self.client.get(f"/recommendations/{rep_plan['id']}/audit", headers=headers_c).json()
+        self.assertEqual(len(rep_audit), 1)
+        self.assertEqual(rep_audit[0]["action"], "generated_replacement")
+        self.assertEqual(rep_audit[0]["details"]["source_plan_id"], plan["id"])
+        self.assertEqual(rep_audit[0]["details"]["bounds_version"], 1)
+        self.assertIn("daily_bounds", rep_audit[0]["details"])
 
         # 8. Client submits original plan for trainer review
         sub = self.client.post(f"/recommendations/{plan['id']}/submit", headers=headers_c)
@@ -543,6 +564,112 @@ class PortalIntegrationTests(unittest.TestCase):
             for opt in p2["result_payload"]["plans"]:
                 self.assertLessEqual(opt["daily_totals"]["kcal"], 1750)
                 self.assertGreaterEqual(opt["daily_totals"]["kcal"], 1500)
+
+    def test_08_replace_slot_edge_and_failure_cases(self):
+        headers_a, user_a = self._register_and_login("Swap A", "swap_a@test.local")
+        headers_b, _ = self._register_and_login("Swap B", "swap_b@test.local")
+        headers_t1 = self._login("trainer1@test.local", "TrainerPass123!")
+
+        self.assertEqual(self.client.post("/allergies/confirm-none", headers=headers_a).status_code, 200)
+        self.assertEqual(
+            self.client.put(
+                "/profile",
+                headers=headers_a,
+                json={"diet": "vegetarian", "preferences": ["fruit", "legumes", "toast"]},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/trainer/assignments", headers=headers_t1, json={"client_email": "swap_a@test.local"}
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                f"/trainer/clients/{user_a['id']}/targets",
+                headers=headers_t1,
+                json={"kcal": {"min": 1650, "max": 1900}, "protein_g": {"min": 65}},
+            ).status_code,
+            200,
+        )
+
+        gen = self.client.post("/recommendations/generate", headers=headers_a, json={"top_k": 3})
+        self.assertEqual(gen.status_code, 201, gen.text)
+        plan = gen.json()
+        self.assertEqual(plan["engine_status"], "CANDIDATE_GENERATED")
+        orig_meals = plan["result_payload"]["plans"][0]["meals"]
+
+        # Breakfast swap changes only breakfast and locks lunch + dinner
+        rep_b = self.client.post(
+            f"/recommendations/{plan['id']}/replace",
+            headers=headers_a,
+            json={"slot": "breakfast", "feedback": "disliked", "plan_index": 0},
+        )
+        self.assertEqual(rep_b.status_code, 201, rep_b.text)
+        rep_b_json = rep_b.json()
+        self.assertEqual(rep_b_json["engine_status"], "CANDIDATE_GENERATED")
+        swapped = rep_b_json["result_payload"]["plans"][0]["meals"]
+        self.assertNotEqual(swapped["breakfast"], orig_meals["breakfast"])
+        self.assertEqual(swapped["lunch"], orig_meals["lunch"])
+        self.assertEqual(swapped["dinner"], orig_meals["dinner"])
+
+        # Cross-client replace forbidden (403)
+        self.assertEqual(
+            self.client.post(
+                f"/recommendations/{plan['id']}/replace",
+                headers=headers_b,
+                json={"slot": "breakfast", "feedback": "skipped", "plan_index": 0},
+            ).status_code,
+            403,
+        )
+
+        # Invalid plan_index rejected (422) and missing plan rejected (404)
+        self.assertEqual(
+            self.client.post(
+                f"/recommendations/{plan['id']}/replace",
+                headers=headers_a,
+                json={"slot": "breakfast", "feedback": "disliked", "plan_index": 9},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/recommendations/999999/replace",
+                headers=headers_a,
+                json={"slot": "breakfast", "feedback": "disliked", "plan_index": 0},
+            ).status_code,
+            404,
+        )
+
+        # Tightening bounds so NO other breakfast fits returns NO_ELIGIBLE_OPTION and blocks submission
+        tight_kcal = plan["result_payload"]["plans"][0]["daily_totals"]["kcal"]
+        self.assertEqual(
+            self.client.put(
+                f"/trainer/clients/{user_a['id']}/targets",
+                headers=headers_t1,
+                json={"kcal": {"min": tight_kcal, "max": tight_kcal}},
+            ).status_code,
+            200,
+        )
+        no_alt = self.client.post(
+            f"/recommendations/{plan['id']}/replace",
+            headers=headers_a,
+            json={"slot": "breakfast", "feedback": "disliked", "plan_index": 0},
+        )
+        self.assertEqual(no_alt.status_code, 201, no_alt.text)
+        no_alt_json = no_alt.json()
+        self.assertEqual(no_alt_json["engine_status"], "NO_ELIGIBLE_OPTION")
+        self.assertEqual(no_alt_json["result_payload"]["plans"], [])
+        self.assertEqual(
+            self.client.post(f"/recommendations/{no_alt_json['id']}/submit", headers=headers_a).status_code,
+            400,
+        )
+        audit_no_alt = self.client.get(
+            f"/recommendations/{no_alt_json['id']}/audit", headers=headers_a
+        ).json()
+        self.assertEqual(audit_no_alt[0]["action"], "generated_replacement")
+        self.assertEqual(audit_no_alt[0]["details"]["bounds_version"], 2)
 
 
 if __name__ == "__main__":

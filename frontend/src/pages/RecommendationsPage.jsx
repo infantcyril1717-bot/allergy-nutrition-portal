@@ -9,10 +9,11 @@ import {
   reviewBadgeClass,
 } from '../utils/formatters'
 
-function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
+function PlanResultDetail({ plan, isHighlighted = false, onRefresh, onPlanCreated, onError, onSuccess }) {
   const [audit, setAudit] = useState([])
   const [showAudit, setShowAudit] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [replacing, setReplacing] = useState(false)
   const [replaceSlot, setReplaceSlot] = useState('lunch')
   const [replaceFeedback, setReplaceFeedback] = useState('disliked')
 
@@ -21,6 +22,9 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
   const screenedMap = Object.fromEntries((result.screened_meals || []).map((m) => [m.id, m]))
   const exclusions = result.exclusions || {}
   const exclusionKeys = Object.keys(exclusions)
+  const replacement = result.replacement || null
+  const firstOptionMealId = replacement && options[0]?.meals ? options[0].meals[replacement.slot] : null
+  const firstOptionMealName = firstOptionMealId ? (screenedMap[firstOptionMealId]?.name || firstOptionMealId) : null
 
   const handleLoadAudit = async () => {
     if (showAudit) {
@@ -41,7 +45,7 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
     try {
       await api.selectPlanOption(plan.id, idx)
       onSuccess(`Selected Option ${idx + 1}.`)
-      await onRefresh()
+      await onRefresh(true)
     } catch (err) {
       onError(err.message || 'Could not select option.')
     } finally {
@@ -51,17 +55,22 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
 
   const handleReplace = async () => {
     setBusy(true)
+    setReplacing(true)
     try {
-      await api.replaceMeal(plan.id, {
+      const created = await api.replaceMeal(plan.id, {
         slot: replaceSlot,
         feedback: replaceFeedback,
         plan_index: plan.selected_plan_index || 0,
       })
-      onSuccess(`Requested AI/ML replacement for ${replaceSlot} (${replaceFeedback}).`)
-      await onRefresh()
+      if (onPlanCreated) {
+        onPlanCreated(created)
+      } else {
+        await onRefresh(true)
+      }
     } catch (err) {
       onError(err.message || 'Could not request replacement.')
     } finally {
+      setReplacing(false)
       setBusy(false)
     }
   }
@@ -71,7 +80,7 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
     try {
       await api.submitPlan(plan.id)
       onSuccess('Draft meal plan submitted for trainer review.')
-      await onRefresh()
+      await onRefresh(true)
     } catch (err) {
       onError(err.message || 'Could not submit plan.')
     } finally {
@@ -85,7 +94,18 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
     (plan.review_status === 'Draft' || plan.review_status === 'Needs Revision')
 
   return (
-    <article className="card info-card">
+    <article
+      id={`plan-card-${plan.id}`}
+      className="card info-card"
+      style={
+        isHighlighted
+          ? {
+              boxShadow: '0 0 0 2px var(--green-primary)',
+              transition: 'box-shadow 0.2s ease',
+            }
+          : { transition: 'box-shadow 0.2s ease' }
+      }
+    >
       <div className="review-card__top">
         <div>
           <h3 className="info-card__title">{plan.title}</h3>
@@ -95,11 +115,29 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
           </p>
         </div>
         <div className="form-actions">
+          {isHighlighted && <span className="badge badge--safe">New Draft</span>}
+          {replacement && <span className="badge badge--info">Swapped {replacement.slot}</span>}
           <span className={`badge ${engineBadgeClass(plan.engine_status)}`}>{plan.engine_status}</span>
           <span className={`badge ${reviewBadgeClass(plan.review_status)}`}>{plan.review_status}</span>
           {plan.is_stale && <span className="badge badge--warn">Stale</span>}
         </div>
       </div>
+
+      {replacement && (
+        <div className={`banner ${options.length > 0 ? 'banner--safe' : 'banner--warn'}`}>
+          <span>
+            <strong>Slot Replacement ({replacement.slot} · {replacement.feedback}):</strong>{' '}
+            Removed <code>{replacement.removed}</code>
+            {firstOptionMealName ? (
+              <>
+                {' '}→ <strong>{firstOptionMealName}</strong> (other slots kept unchanged).
+              </>
+            ) : (
+              ' — no alternative met the current nutrition bounds and allergy rules.'
+            )}
+          </span>
+        </div>
+      )}
 
       {plan.is_stale && (
         <div className="banner banner--warn">
@@ -224,7 +262,7 @@ function PlanResultDetail({ plan, onRefresh, onError, onSuccess }) {
               <option value="repeat">Repeat</option>
             </select>
             <button type="button" className="btn btn--secondary btn--sm" disabled={busy} onClick={handleReplace}>
-              <Icon name="refresh" size={14} /> Replace Slot
+              <Icon name="refresh" size={14} /> {replacing ? 'Replacing...' : 'Replace Slot'}
             </button>
           </div>
         )}
@@ -264,11 +302,12 @@ export function RecommendationsPage({ onNavigate, onDataChange }) {
   const [topK, setTopK] = useState(3)
   const [loading, setLoading] = useState(true)
   const [generating, setGenerating] = useState(false)
+  const [highlightedPlanId, setHighlightedPlanId] = useState(null)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true)
     setError('')
     try {
       const [planRows, info] = await Promise.all([api.getRecommendations(), api.getEngineInfo()])
@@ -277,9 +316,46 @@ export function RecommendationsPage({ onNavigate, onDataChange }) {
     } catch (err) {
       setError(err.message || 'Failed to load recommendations.')
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [])
+
+  const handlePlanCreated = useCallback(
+    (created) => {
+      setError('')
+      setSuccess('')
+      setPlans((prev) => [created, ...prev.filter((item) => item.id !== created.id)])
+      setHighlightedPlanId(created.id)
+      const replacement = created.result_payload?.replacement
+      if (replacement) {
+        if (created.engine_status === 'CANDIDATE_GENERATED' && created.result_payload?.plans?.length > 0) {
+          const opt = created.result_payload.plans[0]
+          const newId = opt.meals?.[replacement.slot]
+          const screened = Object.fromEntries(
+            (created.result_payload.screened_meals || []).map((m) => [m.id, m]),
+          )
+          const newName = newId ? (screened[newId]?.name || newId) : 'updated option'
+          setSuccess(
+            `Created new draft "${created.title}": swapped ${replacement.slot} (removed ${replacement.removed} → ${newName}). Other slots kept unchanged.`,
+          )
+        } else {
+          setError(
+            `Could not find an eligible ${replacement.slot} replacement within current bounds/allergies (${created.engine_status}). Your original plan remains unchanged.`,
+          )
+        }
+      }
+      if (onDataChange) onDataChange()
+      window.requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          const el = document.getElementById(`plan-card-${created.id}`)
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          }
+        }, 40)
+      })
+    },
+    [onDataChange],
+  )
 
   useEffect(() => {
     let active = true
@@ -435,7 +511,9 @@ export function RecommendationsPage({ onNavigate, onDataChange }) {
             <PlanResultDetail
               key={plan.id}
               plan={plan}
+              isHighlighted={plan.id === highlightedPlanId}
               onRefresh={loadData}
+              onPlanCreated={handlePlanCreated}
               onError={setError}
               onSuccess={setSuccess}
             />
