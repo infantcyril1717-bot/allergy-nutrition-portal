@@ -54,7 +54,7 @@ def add_allergy(
     if canonical is None:
         supported = ", ".join(item["key"] for item in get_allergen_vocabulary())
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"Unsupported allergen '{payload.name}'. Supported canonical keys: {supported}. "
                 "Clarify with your trainer before planning."

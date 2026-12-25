@@ -104,7 +104,7 @@ def generate_recommendation(
 
     if result["status"] == "INVALID_INPUT":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=result.get("message", "Invalid recommendation request"),
         )
 
@@ -161,7 +161,7 @@ def select_plan_option(
 
     options = plan.result_payload.get("plans", [])
     if payload.selected_plan_index >= len(options):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid plan option index")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid plan option index")
 
     plan.selected_plan_index = payload.selected_plan_index
     db.commit()
@@ -186,7 +186,7 @@ def replace_meal_in_plan(
     options = source_plan.result_payload.get("plans", [])
     if not options or payload.plan_index >= len(options):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Selected plan has no generated meal options to replace.",
         )
 
@@ -210,7 +210,7 @@ def replace_meal_in_plan(
 
     if result["status"] == "INVALID_INPUT":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=result.get("message", "Invalid replacement request"),
         )
 
@@ -265,7 +265,7 @@ def recheck_custom_day(
         )
     if result["status"] == "INVALID_INPUT":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=result.get("message", "Invalid meal selection"),
         )
     return result

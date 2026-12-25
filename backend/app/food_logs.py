@@ -35,7 +35,7 @@ def _resolve_nutrition(
         )
         if not calc["found"]:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"USDA FDC ID '{usda_fdc_id}' was not found in the SR Legacy catalogue.",
             )
         return {
@@ -70,7 +70,7 @@ def _resolve_nutrition(
 
     if any(v is not None for v in manual_values):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "For manual label entries, provide all four values (kcal, protein_g, carbs_g, fat_g) "
                 "or leave all blank to log as unverified."

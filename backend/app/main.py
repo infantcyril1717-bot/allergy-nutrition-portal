@@ -8,7 +8,8 @@ from sqlalchemy import text
 from . import models  # noqa: F401 - ensure all SQLAlchemy models are registered
 from .allergies import router as allergies_router
 from .auth import router as auth_router
-from .database import Base, engine
+from .bootstrap import bootstrap_trainer_if_configured
+from .database import Base, SessionLocal, engine
 from .food_logs import router as food_logs_router
 from .foods import router as foods_router
 from .profile import router as profile_router
@@ -21,6 +22,8 @@ async def lifespan(app: FastAPI):
     # Creates any missing tables without modifying or dropping existing tables/records.
     if os.getenv("SKIP_STARTUP_DB_INIT") != "1":
         Base.metadata.create_all(bind=engine)
+        with SessionLocal() as db:
+            bootstrap_trainer_if_configured(db)
     yield
 
 
