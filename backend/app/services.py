@@ -13,11 +13,12 @@ from .models import (
     FoodLog,
     MealPlan,
     NutritionBoundVersion,
+    PortalAuditEvent,
     ReviewAudit,
     TrainerAssignment,
     User,
 )
-from .schemas import AssignedTrainerInfo, MealPlanResponse, NutritionTargetsUpdate, ProfileResponse
+from .schemas import AssignedTrainerInfo, FoodLogResponse, MealPlanResponse, NutritionTargetsUpdate, ProfileResponse
 
 
 def utcnow() -> datetime:
@@ -106,22 +107,65 @@ def extract_daily_bounds(profile: ClientProfile) -> dict[str, dict[str, float]]:
     return bounds
 
 
+_BOUND_FIELD_MAP = {
+    "kcal": "kcal",
+    "protein_g": "protein",
+    "carbs_g": "carbs",
+    "fat_g": "fat",
+}
+
+
 def apply_daily_targets(
     profile: ClientProfile,
     targets: NutritionTargetsUpdate,
     actor: User,
-) -> None:
-    def _set_pair(prefix: str, bound):
-        setattr(profile, f"target_{prefix}_min", bound.min if bound else None)
-        setattr(profile, f"target_{prefix}_max", bound.max if bound else None)
+) -> dict[str, dict[str, float]]:
+    """Safely merge partial nutrition bound updates without wiping omitted fields.
 
-    _set_pair("kcal", targets.kcal)
-    _set_pair("protein", targets.protein_g)
-    _set_pair("carbs", targets.carbs_g)
-    _set_pair("fat", targets.fat_g)
+    Validates min <= max against the merged persisted state for every nutrient.
+    Returns the resulting complete daily_bounds dictionary.
+    """
+    clear_set = set(targets.clear_nutrients or [])
+    for nutrient, prefix in _BOUND_FIELD_MAP.items():
+        if nutrient in clear_set:
+            setattr(profile, f"target_{prefix}_min", None)
+            setattr(profile, f"target_{prefix}_max", None)
+            continue
+
+        incoming = getattr(targets, nutrient)
+        if incoming is None:
+            # Field omitted -> retain existing stored min and max values.
+            continue
+
+        current_min = getattr(profile, f"target_{prefix}_min")
+        current_max = getattr(profile, f"target_{prefix}_max")
+        new_min = incoming.min if "min" in incoming.model_fields_set else current_min
+        new_max = incoming.max if "max" in incoming.model_fields_set else current_max
+
+        # Treat explicit None for a single side in a partial payload as retaining existing value
+        # unless the caller explicitly asked to clear via clear_nutrients.
+        if incoming.min is None and "min" in incoming.model_fields_set and incoming.max is not None:
+            new_min = current_min
+        if incoming.max is None and "max" in incoming.model_fields_set and incoming.min is not None:
+            new_max = current_max
+
+        if new_min is not None and new_max is not None and new_min > new_max:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Invalid bounds for {nutrient}: minimum ({new_min}) cannot exceed "
+                    f"maximum ({new_max}) after merging with existing values."
+                ),
+            )
+
+        setattr(profile, f"target_{prefix}_min", round(float(new_min), 3) if new_min is not None else None)
+        setattr(profile, f"target_{prefix}_max", round(float(new_max), 3) if new_max is not None else None)
+
+    merged = extract_daily_bounds(profile)
     profile.targets_set_by_user_id = actor.id
     profile.targets_source = "trainer_professional" if actor.role == "trainer" else "client_self_entered"
     profile.targets_updated_at = utcnow()
+    return merged
 
 
 def get_latest_bound_version(db: Session, client_id: int) -> Optional[int]:
@@ -168,19 +212,84 @@ def record_bound_version(
     return entry
 
 
-def mark_plans_stale(db: Session, client_id: int, reason: str) -> int:
-    """Flag non-rejected plans as stale whenever allergies, diet, or bounds change."""
+def mark_plans_stale(
+    db: Session,
+    client_id: int,
+    reason: str,
+    *,
+    actor: Optional[User] = None,
+    trigger: str = "material_change",
+) -> int:
+    """Flag non-rejected plans as stale and revoke active Approved status on material changes.
+
+    Material change policy:
+    - Any previously Approved plan is downgraded to Needs Revision so an outdated
+      approval can never silently remain valid after allergies, diet, preferences,
+      recent meal history, nutrition bounds, or relevant profile metrics change.
+    - Every invalidated plan records a `stale_invalidated` audit entry.
+    """
     plans = db.scalars(
         select(MealPlan).where(
             MealPlan.client_id == client_id,
             MealPlan.review_status.in_(["Draft", "Pending Review", "Needs Revision", "Approved"]),
-            MealPlan.is_stale.is_(False),
         )
     ).all()
+    now = utcnow()
+    flagged = 0
     for plan in plans:
+        was_approved = plan.review_status == "Approved"
+        already_stale = plan.is_stale
+        if already_stale and not was_approved:
+            continue
+        prev_status = plan.review_status
         plan.is_stale = True
-        plan.stale_reason = reason
-    return len(plans)
+        plan.stale_reason = reason[:255]
+        plan.invalidated_at = now
+        if was_approved:
+            plan.review_status = "Needs Revision"
+        plan.version = (plan.version or 1) + 1
+        flagged += 1
+        if actor is not None:
+            add_audit(
+                db,
+                meal_plan_id=plan.id,
+                actor=actor,
+                action="stale_invalidated",
+                previous_status=prev_status,
+                new_status=plan.review_status,
+                comment=reason,
+                details={
+                    "trigger": trigger,
+                    "approval_revoked": was_approved,
+                },
+            )
+    return flagged
+
+
+def add_portal_audit(
+    db: Session,
+    *,
+    actor: User,
+    action: str,
+    entity_type: str,
+    subject_user_id: Optional[int] = None,
+    entity_id: Optional[int] = None,
+    summary: Optional[str] = None,
+    details: Optional[dict] = None,
+) -> PortalAuditEvent:
+    entry = PortalAuditEvent(
+        subject_user_id=subject_user_id if subject_user_id is not None else actor.id,
+        actor_id=actor.id,
+        actor_role=actor.role,
+        actor_name=actor.name,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        summary=summary,
+        details=details,
+    )
+    db.add(entry)
+    return entry
 
 
 def add_audit(
@@ -255,6 +364,38 @@ def serialize_profile(db: Session, user: User) -> ProfileResponse:
     )
 
 
+def serialize_food_log(entry: FoodLog) -> FoodLogResponse:
+    if entry.nutrition_source == "usda_sr_legacy_2018_04" and entry.nutrition_verified:
+        ver_status = "usda_verified"
+    elif entry.nutrition_source == "manual_label":
+        ver_status = "manual_label_unverified"
+    else:
+        ver_status = "unverified"
+    return FoodLogResponse(
+        id=entry.id,
+        client_id=entry.client_id,
+        food_name=entry.food_name,
+        usda_fdc_id=entry.usda_fdc_id,
+        quantity=entry.quantity,
+        unit=entry.unit,
+        grams_equivalent=entry.grams_equivalent,
+        conversion_note=entry.conversion_note,
+        meal_type=entry.meal_type,
+        log_date=entry.log_date,
+        consumed_at=entry.consumed_at,
+        kcal=entry.kcal,
+        protein_g=entry.protein_g,
+        carbs_g=entry.carbs_g,
+        fat_g=entry.fat_g,
+        nutrition_verified=(ver_status == "usda_verified"),
+        nutrition_source=entry.nutrition_source,
+        nutrition_verification_status=ver_status,
+        notes=entry.notes,
+        created_at=entry.created_at,
+        updated_at=entry.updated_at,
+    )
+
+
 def serialize_meal_plan(db: Session, plan: MealPlan) -> MealPlanResponse:
     client = db.get(User, plan.client_id)
     reviewer = db.get(User, plan.reviewer_id) if plan.reviewer_id else None
@@ -272,6 +413,8 @@ def serialize_meal_plan(db: Session, plan: MealPlan) -> MealPlanResponse:
         review_status=plan.review_status,
         is_stale=plan.is_stale,
         stale_reason=plan.stale_reason,
+        invalidated_at=plan.invalidated_at,
+        version=int(plan.version or 1),
         reviewer_id=plan.reviewer_id,
         reviewer_name=reviewer.name if reviewer else None,
         reviewer_comment=plan.reviewer_comment,
@@ -294,15 +437,24 @@ def build_nutrition_summary(db: Session, client_id: int, target_date: date) -> d
     ).all()
 
     def _sum_logs(logs: list[FoodLog]) -> dict:
-        verified = [row for row in logs if row.nutrition_verified]
+        usda_rows = [
+            row for row in logs
+            if row.nutrition_source == "usda_sr_legacy_2018_04" and row.nutrition_verified
+        ]
+        label_rows = [row for row in logs if row.nutrition_source == "manual_label"]
+        counted = usda_rows + label_rows
         return {
-            "kcal": round(sum(float(r.kcal or 0.0) for r in verified), 1),
-            "protein_g": round(sum(float(r.protein_g or 0.0) for r in verified), 2),
-            "carbs_g": round(sum(float(r.carbs_g or 0.0) for r in verified), 2),
-            "fat_g": round(sum(float(r.fat_g or 0.0) for r in verified), 2),
+            "kcal": round(sum(float(r.kcal or 0.0) for r in counted), 1),
+            "protein_g": round(sum(float(r.protein_g or 0.0) for r in counted), 2),
+            "carbs_g": round(sum(float(r.carbs_g or 0.0) for r in counted), 2),
+            "fat_g": round(sum(float(r.fat_g or 0.0) for r in counted), 2),
+            "usda_verified_kcal": round(sum(float(r.kcal or 0.0) for r in usda_rows), 1),
+            "label_kcal": round(sum(float(r.kcal or 0.0) for r in label_rows), 1),
             "entries_count": len(logs),
-            "verified_entries_count": len(verified),
-            "unverified_entries_count": len(logs) - len(verified),
+            "verified_entries_count": len(usda_rows),
+            "usda_verified_entries_count": len(usda_rows),
+            "label_entries_count": len(label_rows),
+            "unverified_entries_count": len(logs) - len(counted),
         }
 
     totals = _sum_logs(day_logs)
@@ -366,9 +518,9 @@ def build_nutrition_summary(db: Session, client_id: int, target_date: date) -> d
         "comparisons": comparisons,
         "weekly_history": weekly_history,
         "calculation_note": (
-            "Totals include only entries with verified USDA FoodData Central SR Legacy "
-            "(April 2018) calculations or explicit user-entered label values. Unverified foods "
-            "are counted separately and never assigned invented nutrient values."
+            "USDA-verified entries use offline USDA FoodData Central SR Legacy (April 2018) calculations. "
+            "User-entered label values are tracked separately as manual_label_unverified (not independently verified). "
+            "Unidentified custom foods are excluded from macro totals and never assigned invented values."
         ),
     }
 

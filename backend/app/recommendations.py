@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .aiml_bridge import get_catalogue, get_engine_info, recheck_day, recommend
@@ -28,6 +28,8 @@ from .services import (
 
 router = APIRouter(prefix="/recommendations", tags=["AI/ML Recommendations"])
 
+_MUTABLE_PLAN_STATUSES = frozenset({"Draft", "Needs Revision"})
+
 
 def _get_plan_with_access(db: Session, actor: User, plan_id: int) -> MealPlan:
     plan = db.get(MealPlan, plan_id)
@@ -35,6 +37,14 @@ def _get_plan_with_access(db: Session, actor: User, plan_id: int) -> MealPlan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
     ensure_client_read_access(db, actor, plan.client_id)
     return plan
+
+
+def _lock_plan(db: Session, plan_id: int) -> MealPlan | None:
+    """Lock the MealPlan row on PostgreSQL (SELECT ... FOR UPDATE) safely across dialects."""
+    stmt = select(MealPlan).where(MealPlan.id == plan_id)
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
 
 
 @router.get("/engine-info")
@@ -120,6 +130,7 @@ def generate_recommendation(
         selected_plan_index=0,
         review_status="Draft",
         is_stale=False,
+        version=1,
     )
     db.add(plan)
     db.flush()
@@ -153,20 +164,79 @@ def select_plan_option(
     current_user: User = Depends(require_client),
     db: Session = Depends(get_db),
 ):
-    plan = db.get(MealPlan, plan_id)
+    plan = _lock_plan(db, plan_id)
     if not plan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
     if plan.client_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another client's plan")
 
+    if plan.is_stale:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot modify a stale meal plan. Generate a fresh draft using updated profile data.",
+        )
+    if plan.review_status not in _MUTABLE_PLAN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot change selected option while plan status is '{plan.review_status}'. "
+                "Only Draft or Needs Revision plans can be modified."
+            ),
+        )
+    if payload.expected_version is not None and plan.version != payload.expected_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This plan was modified concurrently. Please refresh and try again.",
+        )
+
     options = plan.result_payload.get("plans", [])
     if payload.selected_plan_index >= len(options):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Invalid plan option index")
 
-    plan.selected_plan_index = payload.selected_plan_index
+    prev_index = plan.selected_plan_index
+    if prev_index == payload.selected_plan_index:
+        return serialize_meal_plan(db, plan)
+
+    prev_version = int(plan.version or 1)
+    updated = db.execute(
+        update(MealPlan)
+        .where(
+            MealPlan.id == plan.id,
+            MealPlan.version == prev_version,
+            MealPlan.review_status.in_(tuple(_MUTABLE_PLAN_STATUSES)),
+            MealPlan.is_stale.is_(False),
+        )
+        .values(
+            selected_plan_index=payload.selected_plan_index,
+            version=prev_version + 1,
+        )
+    )
+    if updated.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan changed concurrently. Please refresh and try again.",
+        )
+
+    selected_meals = options[payload.selected_plan_index].get("meals")
+    add_audit(
+        db,
+        meal_plan_id=plan.id,
+        actor=current_user,
+        action="option_selected",
+        previous_status=plan.review_status,
+        new_status=plan.review_status,
+        comment=f"Changed selected plan option from {prev_index + 1} to {payload.selected_plan_index + 1}",
+        details={
+            "previous_index": prev_index,
+            "new_index": payload.selected_plan_index,
+            "meals": selected_meals,
+        },
+    )
     db.commit()
-    db.refresh(plan)
-    return serialize_meal_plan(db, plan)
+    db.expire_all()
+    refreshed = db.get(MealPlan, plan_id)
+    return serialize_meal_plan(db, refreshed)  # type: ignore[arg-type]
 
 
 @router.post("/{plan_id}/replace", response_model=MealPlanResponse, status_code=status.HTTP_201_CREATED)
@@ -177,11 +247,30 @@ def replace_meal_in_plan(
     db: Session = Depends(get_db),
 ):
     """Request a single-slot meal replacement via the AI/ML engine, re-screening all locked meals."""
-    source_plan = db.get(MealPlan, plan_id)
+    source_plan = _lock_plan(db, plan_id)
     if not source_plan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
     if source_plan.client_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another client's plan")
+
+    if source_plan.engine_status != "CANDIDATE_GENERATED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Meal replacement is only available for plans with status CANDIDATE_GENERATED.",
+        )
+    if source_plan.is_stale:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot replace a meal in a stale plan. Generate a fresh plan under your current allergies and bounds.",
+        )
+    if source_plan.review_status not in _MUTABLE_PLAN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot replace a meal while plan status is '{source_plan.review_status}'. "
+                "Only Draft or Needs Revision plans allow slot replacements."
+            ),
+        )
 
     options = source_plan.result_payload.get("plans", [])
     if not options or payload.plan_index >= len(options):
@@ -225,6 +314,7 @@ def replace_meal_in_plan(
         selected_plan_index=0,
         review_status="Draft",
         is_stale=False,
+        version=1,
     )
     db.add(new_plan)
     db.flush()
@@ -283,7 +373,7 @@ def submit_plan_for_review(
     db: Session = Depends(get_db),
 ):
     """Submit a candidate meal plan draft for professional trainer review."""
-    plan = db.get(MealPlan, plan_id)
+    plan = _lock_plan(db, plan_id)
     if not plan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
     if plan.client_id != current_user.id:
@@ -302,12 +392,39 @@ def submit_plan_for_review(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This plan is stale because allergies, diet, or targets changed. Regenerate first.",
         )
-    if plan.review_status == "Approved":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Plan is already approved")
+    if plan.review_status not in _MUTABLE_PLAN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot submit a plan with status '{plan.review_status}'. "
+                "Only Draft or Needs Revision plans can be submitted for review."
+            ),
+        )
 
     prev = plan.review_status
-    plan.review_status = "Pending Review"
-    plan.submitted_at = datetime.now(timezone.utc)
+    prev_version = int(plan.version or 1)
+    now = datetime.now(timezone.utc)
+    updated = db.execute(
+        update(MealPlan)
+        .where(
+            MealPlan.id == plan.id,
+            MealPlan.review_status == prev,
+            MealPlan.version == prev_version,
+            MealPlan.is_stale.is_(False),
+        )
+        .values(
+            review_status="Pending Review",
+            submitted_at=now,
+            version=prev_version + 1,
+        )
+    )
+    if updated.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan was already submitted or modified concurrently. Please refresh.",
+        )
+
     add_audit(
         db,
         meal_plan_id=plan.id,
@@ -316,7 +433,12 @@ def submit_plan_for_review(
         previous_status=prev,
         new_status="Pending Review",
         comment="Submitted draft meal plan for trainer review",
+        details={
+            "selected_plan_index": plan.selected_plan_index,
+            "bounds_version": get_latest_bound_version(db, current_user.id),
+        },
     )
     db.commit()
-    db.refresh(plan)
-    return serialize_meal_plan(db, plan)
+    db.expire_all()
+    refreshed = db.get(MealPlan, plan_id)
+    return serialize_meal_plan(db, refreshed)  # type: ignore[arg-type]

@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 # Ensure JWT secret exists for isolated unit tests without printing/leaking real .env secrets
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-isolated-jwt-secret-key-for-unit-tests")
 os.environ["SKIP_STARTUP_DB_INIT"] = "1"
+os.environ["RATE_LIMIT_ENABLED"] = "0"
 
 from app.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
@@ -83,6 +84,7 @@ class PortalIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(login_res.status_code, 200, login_res.text)
         data = login_res.json()
+        self.client.cookies.clear()
         return {"Authorization": f"Bearer {data['access_token']}"}, data["user"]
 
     def _login(self, email: str, password: str):
@@ -92,7 +94,9 @@ class PortalIntegrationTests(unittest.TestCase):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         self.assertEqual(login_res.status_code, 200, login_res.text)
-        return {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+        token = login_res.json()["access_token"]
+        self.client.cookies.clear()
+        return {"Authorization": f"Bearer {token}"}
 
     def test_01_health_and_auth_guards(self):
         self.assertEqual(self.client.get("/").status_code, 200)
@@ -411,7 +415,7 @@ class PortalIntegrationTests(unittest.TestCase):
             403,
         )
 
-        # 9. Trainer 1 requests revision, then approves
+        # 9. Trainer 1 requests revision; client resubmits; then Trainer 1 approves
         rev = self.client.post(
             f"/trainer/plans/{plan['id']}/review",
             headers=headers_t1,
@@ -419,6 +423,19 @@ class PortalIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(rev.status_code, 200)
         self.assertEqual(rev.json()["review_status"], "Needs Revision")
+
+        # Approving directly from Needs Revision MUST be rejected (409) until client resubmits
+        direct_approve = self.client.post(
+            f"/trainer/plans/{plan['id']}/review",
+            headers=headers_t1,
+            json={"action": "approve", "comment": "Attempt skip resubmit"},
+        )
+        self.assertEqual(direct_approve.status_code, 409)
+
+        # Client resubmits from Needs Revision -> Pending Review
+        resub = self.client.post(f"/recommendations/{plan['id']}/submit", headers=headers_c)
+        self.assertEqual(resub.status_code, 200)
+        self.assertEqual(resub.json()["review_status"], "Pending Review")
 
         app_res = self.client.post(
             f"/trainer/plans/{plan['id']}/review",
@@ -432,14 +449,15 @@ class PortalIntegrationTests(unittest.TestCase):
         audit = self.client.get(f"/recommendations/{plan['id']}/audit", headers=headers_c)
         self.assertEqual(audit.status_code, 200)
         actions = [entry["action"] for entry in audit.json()]
-        self.assertEqual(actions, ["generated", "submitted", "request_revision", "approve"])
+        self.assertEqual(actions, ["generated", "submitted", "request_revision", "submitted", "approve"])
 
-        # 11. Adding an allergy later flags the approved plan as stale!
+        # 11. Adding an allergy later flags the approved plan as stale & revokes approval!
         self.client.post(
             "/allergies", headers=headers_c, json={"name": "milk", "severity": "Moderate"}
         )
         stale_check = self.client.get(f"/recommendations/{plan['id']}", headers=headers_c)
         self.assertTrue(stale_check.json()["is_stale"])
+        self.assertEqual(stale_check.json()["review_status"], "Needs Revision")
 
     def test_07_dynamic_bounds_permissions_versioning_and_stale_invalidation(self):
         headers_ca, client_a = self._register_and_login("Bounds Client A", "bounds_a@test.local")
@@ -642,7 +660,7 @@ class PortalIntegrationTests(unittest.TestCase):
             404,
         )
 
-        # Tightening bounds so NO other breakfast fits returns NO_ELIGIBLE_OPTION and blocks submission
+        # Tightening bounds makes the old plan stale -> replace on stale plan MUST return 409!
         tight_kcal = plan["result_payload"]["plans"][0]["daily_totals"]["kcal"]
         self.assertEqual(
             self.client.put(
@@ -652,8 +670,20 @@ class PortalIntegrationTests(unittest.TestCase):
             ).status_code,
             200,
         )
-        no_alt = self.client.post(
+        stale_rep = self.client.post(
             f"/recommendations/{plan['id']}/replace",
+            headers=headers_a,
+            json={"slot": "breakfast", "feedback": "disliked", "plan_index": 0},
+        )
+        self.assertEqual(stale_rep.status_code, 409)
+
+        # Generate a fresh draft under the tightened v2 bounds -> replace has NO alternative
+        fresh_v2 = self.client.post("/recommendations/generate", headers=headers_a, json={"top_k": 3})
+        self.assertEqual(fresh_v2.status_code, 201, fresh_v2.text)
+        fresh_v2_json = fresh_v2.json()
+        self.assertEqual(fresh_v2_json["engine_status"], "CANDIDATE_GENERATED")
+        no_alt = self.client.post(
+            f"/recommendations/{fresh_v2_json['id']}/replace",
             headers=headers_a,
             json={"slot": "breakfast", "feedback": "disliked", "plan_index": 0},
         )

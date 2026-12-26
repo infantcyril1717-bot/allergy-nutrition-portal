@@ -40,10 +40,14 @@ function PlanResultDetail({ plan, isHighlighted = false, onRefresh, onPlanCreate
     }
   }
 
+  const canModify =
+    !plan.is_stale &&
+    (plan.review_status === 'Draft' || plan.review_status === 'Needs Revision')
+
   const handleSelectOption = async (idx) => {
     setBusy(true)
     try {
-      await api.selectPlanOption(plan.id, idx)
+      await api.selectPlanOption(plan.id, idx, plan.version)
       onSuccess(`Selected Option ${idx + 1}.`)
       await onRefresh(true)
     } catch (err) {
@@ -179,7 +183,8 @@ function PlanResultDetail({ plan, isHighlighted = false, onRefresh, onPlanCreate
                       <button
                         type="button"
                         className="btn btn--secondary btn--sm"
-                        disabled={busy}
+                        disabled={busy || !canModify}
+                        title={!canModify ? 'Only fresh Draft or Needs Revision plans can be modified.' : undefined}
                         onClick={() => handleSelectOption(idx)}
                       >
                         Select Option
@@ -239,7 +244,7 @@ function PlanResultDetail({ plan, isHighlighted = false, onRefresh, onPlanCreate
           </button>
         )}
 
-        {options.length > 0 && (
+        {options.length > 0 && canModify && (
           <div className="form-actions">
             <select
               className="form-select"

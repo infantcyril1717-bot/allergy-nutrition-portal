@@ -6,6 +6,7 @@ import {
   apiRequest,
   normalizeRequestUrl,
   resolveApiBaseUrl,
+  setCsrfToken,
 } from './client.js'
 
 test('development falls back to /api Vite proxy when VITE_API_BASE_URL is unset', () => {
@@ -18,7 +19,7 @@ test('production uses configured VITE_API_BASE_URL and strips trailing slashes',
     resolveApiBaseUrl('https://allergy-nutrition-portal.onrender.com///', true),
     'https://allergy-nutrition-portal.onrender.com',
   )
-  assert.equal(resolveApiBaseUrl('  http://127.0.0.1:8000/  ', true), 'http://127.0.0.1:8000')
+  assert.equal(resolveApiBaseUrl('  /api/  ', true), '/api')
 })
 
 test('production throws clearly when VITE_API_BASE_URL is missing', () => {
@@ -47,6 +48,32 @@ test('normalizeRequestUrl avoids duplicate and trailing slashes', () => {
 
 test('default timeout accommodates Render free-tier cold start', () => {
   assert.ok(DEFAULT_REQUEST_TIMEOUT_MS >= 60_000)
+})
+
+test('apiRequest includes credentials and X-CSRF-Token on mutating calls without Authorization localStorage token', async () => {
+  const originalFetch = globalThis.fetch
+  let capturedInit = null
+  setCsrfToken('csrf-test-token-123')
+  globalThis.fetch = async (_url, init) => {
+    capturedInit = init
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  try {
+    await apiRequest('/allergies', {
+      method: 'POST',
+      body: { name: 'peanut', severity: 'Severe' },
+      baseUrl: 'https://api.example.com',
+    })
+    assert.equal(capturedInit.credentials, 'include')
+    assert.equal(capturedInit.headers['X-CSRF-Token'], 'csrf-test-token-123')
+    assert.equal(capturedInit.headers.Authorization, undefined)
+  } finally {
+    setCsrfToken(null)
+    globalThis.fetch = originalFetch
+  }
 })
 
 test('apiRequest reports friendly timeout error on AbortError', async () => {

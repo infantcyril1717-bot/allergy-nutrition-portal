@@ -8,7 +8,7 @@ from .auth import get_current_user
 from .database import get_db
 from .models import Allergy, User
 from .schemas import AllergyCreate, AllergyResponse, AllergyUpdate
-from .services import get_or_create_profile, mark_plans_stale, require_client
+from .services import add_portal_audit, get_or_create_profile, mark_plans_stale, require_client
 
 router = APIRouter(prefix="/allergies", tags=["Allergies"])
 
@@ -86,7 +86,23 @@ def add_allergy(
         diagnosed_year=payload.diagnosed_year.strip() if payload.diagnosed_year else None,
     )
     db.add(entry)
-    mark_plans_stale(db, current_user.id, f"Allergy added ({canonical}); previous plans require re-screening.")
+    db.flush()
+    flagged = mark_plans_stale(
+        db,
+        current_user.id,
+        f"Allergy added ({canonical}); previous plans require re-screening.",
+        actor=current_user,
+        trigger="allergy_added",
+    )
+    add_portal_audit(
+        db,
+        actor=current_user,
+        action="allergy_added",
+        entity_type="allergy",
+        entity_id=entry.id,
+        summary=f"Added allergy '{canonical}' ({payload.severity})",
+        details={"allergen_key": canonical, "severity": payload.severity, "stale_plans_flagged": flagged},
+    )
     db.commit()
     db.refresh(entry)
     return entry
@@ -108,6 +124,14 @@ def confirm_no_allergies(
         )
     profile = get_or_create_profile(db, current_user.id)
     profile.allergies_declared = True
+    add_portal_audit(
+        db,
+        actor=current_user,
+        action="allergies_confirmed_none",
+        entity_type="profile",
+        entity_id=profile.id,
+        summary="Client confirmed zero known food allergies",
+    )
     db.commit()
     return {"allergies_declared": True, "allergies_count": 0}
 
@@ -137,7 +161,22 @@ def update_allergy(
     if payload.diagnosed_year is not None:
         entry.diagnosed_year = payload.diagnosed_year.strip() or None
 
-    mark_plans_stale(db, current_user.id, f"Allergy updated ({entry.allergen_key}); please review plans.")
+    flagged = mark_plans_stale(
+        db,
+        current_user.id,
+        f"Allergy updated ({entry.allergen_key}); please review plans.",
+        actor=current_user,
+        trigger="allergy_updated",
+    )
+    add_portal_audit(
+        db,
+        actor=current_user,
+        action="allergy_updated",
+        entity_type="allergy",
+        entity_id=entry.id,
+        summary=f"Updated allergy '{entry.allergen_key}' ({entry.severity})",
+        details={"allergen_key": entry.allergen_key, "severity": entry.severity, "stale_plans_flagged": flagged},
+    )
     db.commit()
     db.refresh(entry)
     return entry
@@ -159,7 +198,23 @@ def delete_allergy(
         )
 
     key = entry.allergen_key
+    entry_id = entry.id
     db.delete(entry)
-    mark_plans_stale(db, current_user.id, f"Allergy removed ({key}); please regenerate and re-review.")
+    flagged = mark_plans_stale(
+        db,
+        current_user.id,
+        f"Allergy removed ({key}); please regenerate and re-review.",
+        actor=current_user,
+        trigger="allergy_deleted",
+    )
+    add_portal_audit(
+        db,
+        actor=current_user,
+        action="allergy_deleted",
+        entity_type="allergy",
+        entity_id=entry_id,
+        summary=f"Removed allergy '{key}'",
+        details={"allergen_key": key, "stale_plans_flagged": flagged},
+    )
     db.commit()
     return None

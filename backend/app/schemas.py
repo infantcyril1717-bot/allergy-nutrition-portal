@@ -28,9 +28,15 @@ class UserResponse(BaseModel):
 
 
 class TokenResponse(BaseModel):
-    access_token: str
+    access_token: Optional[str] = None
     token_type: str = "bearer"
+    csrf_token: Optional[str] = None
     user: UserResponse
+
+
+class SessionResponse(BaseModel):
+    user: UserResponse
+    csrf_token: Optional[str] = None
 
 
 # --- Profile & Targets Schemas ---
@@ -55,6 +61,7 @@ class NutritionTargetsUpdate(BaseModel):
     protein_g: Optional[NutritionBound] = None
     carbs_g: Optional[NutritionBound] = None
     fat_g: Optional[NutritionBound] = None
+    clear_nutrients: Optional[list[Literal["kcal", "protein_g", "carbs_g", "fat_g"]]] = None
     note: Optional[str] = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
@@ -62,8 +69,11 @@ class NutritionTargetsUpdate(BaseModel):
         def _has_bound(b: Optional[NutritionBound]) -> bool:
             return b is not None and (b.min is not None or b.max is not None)
 
-        if not any(_has_bound(getattr(self, k)) for k in ("kcal", "protein_g", "carbs_g", "fat_g")):
-            raise ValueError("Provide at least one nutrition target bound (min or max).")
+        has_clear = bool(self.clear_nutrients)
+        if not has_clear and not any(
+            _has_bound(getattr(self, k)) for k in ("kcal", "protein_g", "carbs_g", "fat_g")
+        ):
+            raise ValueError("Provide at least one nutrition target bound (min or max) or clear_nutrients.")
         return self
 
 
@@ -214,6 +224,7 @@ class FoodLogResponse(BaseModel):
     fat_g: Optional[float] = None
     nutrition_verified: bool
     nutrition_source: str
+    nutrition_verification_status: str = "unverified"
     notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -242,6 +253,7 @@ class RecheckDayRequest(BaseModel):
 
 class SelectPlanOptionRequest(BaseModel):
     selected_plan_index: int = Field(ge=0, le=9)
+    expected_version: Optional[int] = Field(default=None, ge=1)
 
 
 class MealPlanResponse(BaseModel):
@@ -258,6 +270,8 @@ class MealPlanResponse(BaseModel):
     review_status: str
     is_stale: bool
     stale_reason: Optional[str] = None
+    invalidated_at: Optional[datetime] = None
+    version: int = 1
     reviewer_id: Optional[int] = None
     reviewer_name: Optional[str] = None
     reviewer_comment: Optional[str] = None
@@ -291,3 +305,26 @@ class AssignClientRequest(BaseModel):
 class TrainerReviewActionRequest(BaseModel):
     action: Literal["approve", "reject", "request_revision"]
     comment: str = Field(min_length=2, max_length=1000)
+    expected_version: Optional[int] = Field(default=None, ge=1)
+
+
+class PortalAuditEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    subject_user_id: Optional[int] = None
+    actor_id: Optional[int] = None
+    actor_role: str
+    actor_name: str
+    action: str
+    entity_type: str
+    entity_id: Optional[int] = None
+    summary: Optional[str] = None
+    details: Optional[dict[str, Any]] = None
+    created_at: datetime
+
+
+class DeleteAccountRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    confirmation: Literal["DELETE MY ACCOUNT"]
+    purge_personal_data: bool = False

@@ -20,10 +20,14 @@ function TrainerPlanReviewCard({ plan, onReviewed, onError }) {
   const options = result.plans || []
   const screenedMap = Object.fromEntries((result.screened_meals || []).map((m) => [m.id, m]))
   const selectedOpt = options[plan.selected_plan_index || 0]
+  const isPending = plan.review_status === 'Pending Review'
   const canApprove =
+    isPending &&
     plan.engine_status === 'CANDIDATE_GENERATED' &&
     !plan.is_stale &&
     (!plan.normalized_allergies || plan.normalized_allergies.length === 0)
+  const canReject = isPending
+  const canRequestRevision = isPending || plan.review_status === 'Approved'
 
   const handleAction = async (action) => {
     if (comment.trim().length < 2) {
@@ -32,7 +36,7 @@ function TrainerPlanReviewCard({ plan, onReviewed, onError }) {
     }
     setBusy(true)
     try {
-      await api.reviewPlan(plan.id, action, comment.trim())
+      await api.reviewPlan(plan.id, action, comment.trim(), plan.version)
       setComment('')
       await onReviewed(`Plan "${plan.title}" marked as ${action === 'approve' ? 'Approved' : action === 'reject' ? 'Rejected' : 'Needs Revision'}.`)
     } catch (err) {
@@ -125,15 +129,27 @@ function TrainerPlanReviewCard({ plan, onReviewed, onError }) {
             type="button"
             className="btn btn--primary"
             disabled={busy || !canApprove}
-            title={!canApprove ? 'Blocked, stale, or allergy-unverified plans cannot be approved.' : undefined}
+            title={!canApprove ? 'Only fresh, unblocked Pending Review plans without declared allergies can be approved.' : undefined}
             onClick={() => handleAction('approve')}
           >
             <Icon name="checkCircle" size={16} /> Approve
           </button>
-          <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => handleAction('request_revision')}>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            disabled={busy || !canRequestRevision}
+            title={!canRequestRevision ? 'Revision can only be requested for Pending Review or Approved plans.' : undefined}
+            onClick={() => handleAction('request_revision')}
+          >
             Request Modification
           </button>
-          <button type="button" className="btn btn--danger" disabled={busy} onClick={() => handleAction('reject')}>
+          <button
+            type="button"
+            className="btn btn--danger"
+            disabled={busy || !canReject}
+            title={!canReject ? 'Only Pending Review plans can be rejected.' : undefined}
+            onClick={() => handleAction('reject')}
+          >
             <Icon name="xCircle" size={16} /> Reject
           </button>
           <button type="button" className="btn btn--ghost btn--sm" onClick={toggleAudit}>
@@ -410,21 +426,32 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
     event.preventDefault()
     setError('')
     setSuccess('')
-    const buildBound = (minStr, maxStr) => {
-      if (minStr === '' && maxStr === '') return null
-      const obj = {}
-      if (minStr !== '') obj.min = Number(minStr)
-      if (maxStr !== '') obj.max = Number(maxStr)
-      return obj
+    const payload = { note: targets.note.trim() || null }
+    const clearNutrients = []
+    const existing = detail?.profile?.daily_bounds || {}
+    const mapping = [
+      ['kcal', 'kcal_min', 'kcal_max'],
+      ['protein_g', 'protein_min', 'protein_max'],
+      ['carbs_g', 'carbs_min', 'carbs_max'],
+      ['fat_g', 'fat_min', 'fat_max'],
+    ]
+    for (const [key, minKey, maxKey] of mapping) {
+      const minStr = String(targets[minKey] ?? '').trim()
+      const maxStr = String(targets[maxKey] ?? '').trim()
+      if (minStr === '' && maxStr === '') {
+        if (existing[key]) clearNutrients.push(key)
+      } else {
+        const obj = {}
+        if (minStr !== '') obj.min = Number(minStr)
+        if (maxStr !== '') obj.max = Number(maxStr)
+        payload[key] = obj
+      }
+    }
+    if (clearNutrients.length > 0) {
+      payload.clear_nutrients = clearNutrients
     }
     try {
-      const res = await api.setTrainerClientTargets(selectedClientId, {
-        kcal: buildBound(targets.kcal_min, targets.kcal_max),
-        protein_g: buildBound(targets.protein_min, targets.protein_max),
-        carbs_g: buildBound(targets.carbs_min, targets.carbs_max),
-        fat_g: buildBound(targets.fat_min, targets.fat_max),
-        note: targets.note.trim() || null,
-      })
+      const res = await api.setTrainerClientTargets(selectedClientId, payload)
       setSuccess(
         `Saved professional bounds v${res.version_entry?.version ?? ''}. ${res.stale_plans_flagged} existing plan(s) flagged stale.`,
       )
@@ -597,9 +624,25 @@ export function TrainerClientsPage({ selectedClientId, onSelectClient }) {
                         <td style={{ textTransform: 'capitalize' }}>{f.meal_type}</td>
                         <td>{f.food_name}</td>
                         <td>{f.quantity} {f.unit}</td>
-                        <td>{f.nutrition_verified ? `${f.kcal} kcal` : '—'}</td>
-                        <td>{f.nutrition_verified ? `${f.protein_g}g / ${f.carbs_g}g / ${f.fat_g}g` : 'Not estimated'}</td>
-                        <td><span className="badge badge--neutral">{f.nutrition_source}</span></td>
+                        <td>{f.nutrition_verified || f.nutrition_source === 'manual_label' ? `${f.kcal} kcal` : '—'}</td>
+                        <td>{f.nutrition_verified || f.nutrition_source === 'manual_label' ? `${f.protein_g}g / ${f.carbs_g}g / ${f.fat_g}g` : 'Not estimated'}</td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              f.nutrition_source === 'usda_sr_legacy_2018_04'
+                                ? 'badge--safe'
+                                : f.nutrition_source === 'manual_label'
+                                  ? 'badge--info'
+                                  : 'badge--warn'
+                            }`}
+                          >
+                            {f.nutrition_source === 'usda_sr_legacy_2018_04'
+                              ? 'USDA Verified'
+                              : f.nutrition_source === 'manual_label'
+                                ? 'Label (Unverified)'
+                                : 'Unverified'}
+                          </span>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

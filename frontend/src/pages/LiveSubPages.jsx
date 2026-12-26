@@ -342,6 +342,33 @@ export function LiveFoodCataloguePage({ searchQuery = '' }) {
       </div>
 
       {error && <div className="banner banner--error">{error}</div>}
+      {catalogue?.coverage && (
+        <div className="subpage__grid-2">
+          <div className="card info-card">
+            <div className="review-card__top">
+              <h2 className="info-card__title">Daily Food Logging Dataset</h2>
+              <span className="badge badge--neutral">Logging Only</span>
+            </div>
+            <p className="form-hint">
+              <strong>{catalogue.coverage.daily_logging_dataset.count.toLocaleString()}</strong> offline foods (
+              {catalogue.coverage.daily_logging_dataset.name}).{' '}
+              {catalogue.coverage.daily_logging_dataset.purpose}
+            </p>
+          </div>
+          <div className="card info-card">
+            <div className="review-card__top">
+              <h2 className="info-card__title">AI/ML Recommendation Catalogue</h2>
+              <span className="badge badge--safe">Planner Eligible</span>
+            </div>
+            <p className="form-hint">
+              <strong>{catalogue.coverage.recommendation_engine.mapped_ingredients_count}</strong> mapped ingredients ·{' '}
+              <strong>{catalogue.coverage.recommendation_engine.meal_templates_count}</strong> fixed meal templates (
+              {catalogue.coverage.recommendation_engine.eligible_templates_count} eligible,{' '}
+              {catalogue.coverage.recommendation_engine.blocked_templates_count} blocked for your profile).
+            </p>
+          </div>
+        </div>
+      )}
       {catalogue?.note && <div className="banner banner--info">{catalogue.note}</div>}
 
       {tab === 'usda' && (
@@ -497,16 +524,66 @@ export function LiveClientReviewsPage() {
 export function LiveSettingsPage() {
   const { user, logout } = useAuth()
   const [engineInfo, setEngineInfo] = useState(null)
+  const [exportMsg, setExportMsg] = useState('')
+  const [deletePassword, setDeletePassword] = useState('')
+  const [deleteConfirm, setDeleteConfirm] = useState('')
+  const [purgeData, setPurgeData] = useState(false)
+  const [privacyError, setPrivacyError] = useState('')
+  const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     api.getEngineInfo().then(setEngineInfo).catch(() => {})
   }, [])
 
+  const handleExport = async () => {
+    setPrivacyError('')
+    setExportMsg('')
+    setBusy(true)
+    try {
+      const data = await api.exportMyData()
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `nutrisafe-export-${user?.id || 'account'}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      setExportMsg('Downloaded JSON export of your portal records.')
+    } catch (err) {
+      setPrivacyError(err.message || 'Could not export account data.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDeleteAccount = async (event) => {
+    event.preventDefault()
+    setPrivacyError('')
+    setExportMsg('')
+    if (deleteConfirm !== 'DELETE MY ACCOUNT') {
+      setPrivacyError('Please type DELETE MY ACCOUNT exactly to confirm.')
+      return
+    }
+    setBusy(true)
+    try {
+      await api.deleteAccount({
+        current_password: deletePassword,
+        confirmation: deleteConfirm,
+        purge_personal_data: purgeData,
+      })
+      await logout('Your account has been deactivated as requested.')
+    } catch (err) {
+      setPrivacyError(err.message || 'Could not deactivate account.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="subpage">
       <div className="subpage__header">
         <h1 className="subpage__title">Settings &amp; System Info</h1>
-        <p className="subpage__subtitle">Account session, AI/ML engine provenance, and allergy-safety notices</p>
+        <p className="subpage__subtitle">Account session, privacy controls, AI/ML engine provenance, and allergy-safety notices</p>
       </div>
 
       <section className="card info-card settings-card">
@@ -514,6 +591,7 @@ export function LiveSettingsPage() {
         <dl className="detail-list">
           <div className="detail-list__row"><dt>Signed in as</dt><dd>{user?.name} ({user?.email})</dd></div>
           <div className="detail-list__row"><dt>Role</dt><dd style={{ textTransform: 'capitalize' }}>{user?.role}</dd></div>
+          <div className="detail-list__row"><dt>Session Storage</dt><dd>HttpOnly Cookie + CSRF Protection</dd></div>
         </dl>
         <div className="form-actions">
           <button type="button" className="btn btn--danger" onClick={() => logout('')}>
@@ -521,6 +599,40 @@ export function LiveSettingsPage() {
           </button>
         </div>
       </section>
+
+      {user?.role === 'client' && (
+        <section className="card info-card settings-card">
+          <h2 className="info-card__title">Privacy &amp; Data Retention</h2>
+          <p className="form-hint">
+            Food logs are analysis inputs only and are never used automatically for AI/ML model training.
+            Audit records are retained in anonymized form for safety traceability.
+          </p>
+          {privacyError && <div className="banner banner--error">{privacyError}</div>}
+          {exportMsg && <div className="banner banner--safe">{exportMsg}</div>}
+          <div className="form-actions">
+            <button type="button" className="btn btn--secondary" disabled={busy} onClick={handleExport}>
+              Download My Data (JSON)
+            </button>
+          </div>
+          <form className="form-stack" onSubmit={handleDeleteAccount} style={{ marginTop: 12 }}>
+            <div className="form-field">
+              <label htmlFor="delete-pwd" className="form-label">Current Password</label>
+              <input id="delete-pwd" type="password" className="form-input" value={deletePassword} onChange={(e) => setDeletePassword(e.target.value)} required />
+            </div>
+            <div className="form-field">
+              <label htmlFor="delete-confirm" className="form-label">Type <code>DELETE MY ACCOUNT</code> to confirm deactivation</label>
+              <input id="delete-confirm" type="text" className="form-input" value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} required />
+            </div>
+            <label className="form-hint" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={purgeData} onChange={(e) => setPurgeData(e.target.checked)} />
+              Also anonymize my profile and delete my food logs and allergy records
+            </label>
+            <button type="submit" className="btn btn--danger" disabled={busy}>
+              Deactivate Account
+            </button>
+          </form>
+        </section>
+      )}
 
       {engineInfo && (
         <section className="card info-card settings-card">

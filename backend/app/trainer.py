@@ -3,11 +3,11 @@ from datetime import date, datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import Allergy, FoodLog, MealPlan, ReviewAudit, TrainerAssignment, User
+from .models import Allergy, FoodLog, MealPlan, PortalAuditEvent, ReviewAudit, TrainerAssignment, User
 from .schemas import (
     AllergyResponse,
     AssignClientRequest,
@@ -15,20 +15,24 @@ from .schemas import (
     MealPlanResponse,
     NutritionBoundVersionResponse,
     NutritionTargetsUpdate,
+    PortalAuditEventResponse,
     ReviewAuditResponse,
     TrainerReviewActionRequest,
 )
 from .services import (
     add_audit,
+    add_portal_audit,
     apply_daily_targets,
     build_nutrition_summary,
     ensure_trainer_assigned,
     extract_daily_bounds,
     get_bound_version_history,
+    get_latest_bound_version,
     get_or_create_profile,
     mark_plans_stale,
     record_bound_version,
     require_trainer,
+    serialize_food_log,
     serialize_meal_plan,
     serialize_profile,
 )
@@ -111,6 +115,17 @@ def assign_client_by_email(
         notes=payload.notes.strip() if payload.notes else None,
     )
     db.add(assignment)
+    db.flush()
+    add_portal_audit(
+        db,
+        actor=current_user,
+        subject_user_id=client.id,
+        action="client_assigned",
+        entity_type="assignment",
+        entity_id=assignment.id,
+        summary=f"Assigned client {client.email} to trainer {current_user.email}",
+        details={"trainer_id": current_user.id, "client_id": client.id},
+    )
     db.commit()
     db.refresh(assignment)
     return {
@@ -129,6 +144,15 @@ def unassign_client(
     db: Session = Depends(get_db),
 ):
     assignment = ensure_trainer_assigned(db, current_user.id, client_id)
+    add_portal_audit(
+        db,
+        actor=current_user,
+        subject_user_id=client_id,
+        action="client_unassigned",
+        entity_type="assignment",
+        entity_id=assignment.id,
+        summary=f"Unassigned client #{client_id} from trainer {current_user.email}",
+    )
     db.delete(assignment)
     db.commit()
     return None
@@ -167,7 +191,7 @@ def get_assigned_client_detail(
         "profile": serialize_profile(db, client),
         "allergies": [AllergyResponse.model_validate(a) for a in allergies],
         "nutrition_summary": build_nutrition_summary(db, client_id, d),
-        "food_logs": [FoodLogResponse.model_validate(f) for f in food_logs],
+        "food_logs": [serialize_food_log(f) for f in food_logs],
         "meal_plans": [serialize_meal_plan(db, p) for p in plans],
         "bound_history": [
             NutritionBoundVersionResponse.model_validate(v)
@@ -204,7 +228,7 @@ def get_client_food_logs(
     if log_date is not None:
         stmt = stmt.where(FoodLog.log_date == log_date)
     stmt = stmt.order_by(FoodLog.log_date.desc(), FoodLog.consumed_at.asc(), FoodLog.id.asc())
-    return list(db.scalars(stmt).all())
+    return [serialize_food_log(f) for f in db.scalars(stmt).all()]
 
 
 @router.get("/clients/{client_id}/nutrition-summary")
@@ -231,10 +255,14 @@ def set_client_professional_targets(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
 
     profile = get_or_create_profile(db, client.id)
-    apply_daily_targets(profile, payload, actor=current_user)
-    new_bounds = extract_daily_bounds(profile)
+    previous_bounds = extract_daily_bounds(profile)
+    new_bounds = apply_daily_targets(profile, payload, actor=current_user)
     stale_count = mark_plans_stale(
-        db, client.id, "Trainer updated professional nutrition bounds; regenerate and re-review plans."
+        db,
+        client.id,
+        "Trainer updated professional nutrition bounds; regenerate and re-review plans.",
+        actor=current_user,
+        trigger="nutrition_bounds_updated",
     )
     version_entry = record_bound_version(
         db,
@@ -243,6 +271,23 @@ def set_client_professional_targets(
         daily_bounds=new_bounds,
         note=payload.note,
         stale_plans_flagged=stale_count,
+    )
+    db.flush()
+    add_portal_audit(
+        db,
+        actor=current_user,
+        subject_user_id=client.id,
+        action="nutrition_targets_updated",
+        entity_type="nutrition_bounds",
+        entity_id=version_entry.id,
+        summary=f"Updated daily nutrition bounds to v{version_entry.version}",
+        details={
+            "version": version_entry.version,
+            "previous_bounds": previous_bounds,
+            "new_bounds": new_bounds,
+            "note": payload.note,
+            "stale_plans_flagged": stale_count,
+        },
     )
     db.commit()
     db.refresh(version_entry)
@@ -287,6 +332,13 @@ def list_assigned_client_reviews(
     return [serialize_meal_plan(db, p) for p in plans]
 
 
+_ALLOWED_REVIEW_TRANSITIONS: dict[str, set[str]] = {
+    "approve": {"Pending Review"},
+    "reject": {"Pending Review"},
+    "request_revision": {"Pending Review", "Approved"},
+}
+
+
 @router.post("/plans/{plan_id}/review", response_model=MealPlanResponse)
 def review_meal_plan(
     plan_id: int,
@@ -294,7 +346,10 @@ def review_meal_plan(
     current_user: User = Depends(require_trainer),
     db: Session = Depends(get_db),
 ):
-    plan = db.get(MealPlan, plan_id)
+    stmt = select(MealPlan).where(MealPlan.id == plan_id)
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    plan = db.scalar(stmt)
     if not plan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
     ensure_trainer_assigned(db, current_user.id, plan.client_id)
@@ -305,6 +360,22 @@ def review_meal_plan(
         "request_revision": "Needs Revision",
     }
     new_status = action_to_status[payload.action]
+    allowed_prev = _ALLOWED_REVIEW_TRANSITIONS[payload.action]
+
+    if payload.expected_version is not None and int(plan.version or 1) != payload.expected_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan was updated concurrently by another request. Please refresh and review again.",
+        )
+
+    if plan.review_status not in allowed_prev:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Invalid review transition: cannot perform '{payload.action}' while plan status is "
+                f"'{plan.review_status}'."
+            ),
+        )
 
     if payload.action == "approve":
         if plan.engine_status != "CANDIDATE_GENERATED":
@@ -324,10 +395,31 @@ def review_meal_plan(
             )
 
     prev = plan.review_status
-    plan.review_status = new_status
-    plan.reviewer_id = current_user.id
-    plan.reviewer_comment = payload.comment.strip()
-    plan.reviewed_at = datetime.now(timezone.utc)
+    prev_version = int(plan.version or 1)
+    comment = payload.comment.strip()
+    now = datetime.now(timezone.utc)
+
+    updated = db.execute(
+        update(MealPlan)
+        .where(
+            MealPlan.id == plan.id,
+            MealPlan.review_status == prev,
+            MealPlan.version == prev_version,
+        )
+        .values(
+            review_status=new_status,
+            reviewer_id=current_user.id,
+            reviewer_comment=comment,
+            reviewed_at=now,
+            version=prev_version + 1,
+        )
+    )
+    if updated.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent review conflict detected. Please refresh and verify the latest plan status.",
+        )
 
     add_audit(
         db,
@@ -336,15 +428,36 @@ def review_meal_plan(
         action=payload.action,
         previous_status=prev,
         new_status=new_status,
-        comment=plan.reviewer_comment,
+        comment=comment,
         details={
             "engine_status": plan.engine_status,
             "normalized_allergies": plan.normalized_allergies,
+            "selected_plan_index": plan.selected_plan_index,
+            "bounds_version": get_latest_bound_version(db, plan.client_id),
+            "previous_version": prev_version,
         },
     )
     db.commit()
-    db.refresh(plan)
-    return serialize_meal_plan(db, plan)
+    db.expire_all()
+    refreshed = db.get(MealPlan, plan_id)
+    return serialize_meal_plan(db, refreshed)  # type: ignore[arg-type]
+
+
+@router.get("/clients/{client_id}/audit", response_model=list[PortalAuditEventResponse])
+def get_client_portal_audit(
+    client_id: int,
+    current_user: User = Depends(require_trainer),
+    db: Session = Depends(get_db),
+):
+    ensure_trainer_assigned(db, current_user.id, client_id)
+    return list(
+        db.scalars(
+            select(PortalAuditEvent)
+            .where(PortalAuditEvent.subject_user_id == client_id)
+            .order_by(PortalAuditEvent.created_at.desc(), PortalAuditEvent.id.desc())
+            .limit(200)
+        ).all()
+    )
 
 
 @router.get("/plans/{plan_id}/audit", response_model=list[ReviewAuditResponse])

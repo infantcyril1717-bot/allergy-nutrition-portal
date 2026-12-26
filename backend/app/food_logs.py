@@ -10,7 +10,7 @@ from .auth import get_current_user
 from .database import get_db
 from .models import FoodLog, User
 from .schemas import FoodLogCreate, FoodLogResponse, FoodLogUpdate
-from .services import build_nutrition_summary, require_client
+from .services import build_nutrition_summary, require_client, serialize_food_log
 from .usda_service import calculate_usda_nutrition, compute_grams
 
 router = APIRouter(tags=["Food Tracking & Nutrition"])
@@ -51,20 +51,61 @@ def _resolve_nutrition(
             "nutrition_source": calc["nutrition_source"],
         }
 
-    # 2. Explicit user-supplied nutrition label values (all four required for verified total)
+    # 2. Explicit user-supplied nutrition label values (all four required; NEVER marked USDA-verified)
     manual_values = (manual_kcal, manual_protein_g, manual_carbs_g, manual_fat_g)
     grams, note = compute_grams(quantity, unit, grams_override=grams_per_serving)
     if all(v is not None for v in manual_values):
+        kcal = round(float(manual_kcal), 1)  # type: ignore[arg-type]
+        protein = round(float(manual_protein_g), 2)  # type: ignore[arg-type]
+        carbs = round(float(manual_carbs_g), 2)  # type: ignore[arg-type]
+        fat = round(float(manual_fat_g), 2)  # type: ignore[arg-type]
+
+        # Validate Atwater macro-energy consistency (4*P + 4*C + 9*F) with generous
+        # tolerance for fiber/sugar alcohols/label rounding, while rejecting absurd typos.
+        macro_kcal = (protein * 4.0) + (carbs * 4.0) + (fat * 9.0)
+        if macro_kcal > 40.0 and kcal == 0.0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Entered calories (0 kcal) conflict with macronutrients "
+                    f"(estimated ~{round(macro_kcal)} kcal from 4P+4C+9F)."
+                ),
+            )
+        if macro_kcal > 0.0:
+            diff = abs(kcal - macro_kcal)
+            if diff > max(120.0, macro_kcal * 0.65):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Entered calories ({kcal} kcal) appear inconsistent with macros "
+                        f"(estimated ~{round(macro_kcal)} kcal from 4P+4C+9F). Please verify the label."
+                    ),
+                )
+        if grams is not None and unit in {"g", "kg", "oz", "lb"}:
+            macro_mass = protein + carbs + fat
+            if macro_mass > (grams * 1.15) + 1.0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Combined macros ({round(macro_mass, 1)} g) exceed the entered food weight "
+                        f"({round(grams, 1)} g). Please verify quantity and label values."
+                    ),
+                )
+
+        label_note = (
+            "User-provided nutrition label — NOT independently verified by USDA or a trainer."
+        )
+        combined_note = f"{note}; {label_note}" if grams is not None else label_note
         return {
             "food_name": food_name.strip(),
             "usda_fdc_id": None,
             "grams_equivalent": grams,
-            "conversion_note": note if grams is not None else "Manual nutrition label entry",
-            "kcal": round(float(manual_kcal), 1),  # type: ignore[arg-type]
-            "protein_g": round(float(manual_protein_g), 2),  # type: ignore[arg-type]
-            "carbs_g": round(float(manual_carbs_g), 2),  # type: ignore[arg-type]
-            "fat_g": round(float(manual_fat_g), 2),  # type: ignore[arg-type]
-            "nutrition_verified": True,
+            "conversion_note": combined_note,
+            "kcal": kcal,
+            "protein_g": protein,
+            "carbs_g": carbs,
+            "fat_g": fat,
+            "nutrition_verified": False,
             "nutrition_source": "manual_label",
         }
 
@@ -105,7 +146,7 @@ def list_food_logs(
     if log_date is not None:
         stmt = stmt.where(FoodLog.log_date == log_date)
     stmt = stmt.order_by(FoodLog.log_date.desc(), FoodLog.consumed_at.asc(), FoodLog.id.asc())
-    return list(db.scalars(stmt).all())
+    return [serialize_food_log(row) for row in db.scalars(stmt).all()]
 
 
 @router.post("/food-logs", response_model=FoodLogResponse, status_code=status.HTTP_201_CREATED)
@@ -152,7 +193,7 @@ def create_food_log(
     db.add(entry)
     db.commit()
     db.refresh(entry)
-    return entry
+    return serialize_food_log(entry)
 
 
 @router.put("/food-logs/{log_id}", response_model=FoodLogResponse)
@@ -189,10 +230,16 @@ def update_food_log(
         or manual_touched
     ):
         # If updating an existing manual label without touching manual fields, preserve existing values
+        # AND keep the unverified manual-label disclosure in conversion_note.
         if not new_fdc and not manual_touched and entry.nutrition_source == "manual_label":
             grams, note = compute_grams(new_qty, new_unit, grams_override=payload.grams_per_serving)
+            label_note = (
+                "User-provided nutrition label — NOT independently verified by USDA or a trainer."
+            )
             entry.grams_equivalent = grams
-            entry.conversion_note = note
+            entry.conversion_note = f"{note}; {label_note}" if grams is not None else label_note
+            entry.nutrition_verified = False
+            entry.nutrition_source = "manual_label"
         else:
             resolved = _resolve_nutrition(
                 usda_fdc_id=new_fdc if not manual_touched else None,
@@ -232,7 +279,7 @@ def update_food_log(
 
     db.commit()
     db.refresh(entry)
-    return entry
+    return serialize_food_log(entry)
 
 
 @router.delete("/food-logs/{log_id}", status_code=status.HTTP_204_NO_CONTENT)

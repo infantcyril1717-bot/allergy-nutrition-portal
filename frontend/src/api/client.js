@@ -1,5 +1,7 @@
 export const DEFAULT_REQUEST_TIMEOUT_MS = 75_000
-const TOKEN_STORAGE_KEY = 'nutrisafe_access_token'
+const LEGACY_TOKEN_STORAGE_KEY = 'nutrisafe_access_token'
+const CSRF_COOKIE_NAME = 'nutrisafe_csrf_token'
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH'])
 
 export function resolveApiBaseUrl(rawUrl, isProd = false) {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
@@ -19,7 +21,7 @@ export function resolveApiBaseUrl(rawUrl, isProd = false) {
 
   if (isProd) {
     throw new Error(
-      'VITE_API_BASE_URL is required in production builds. Configure VITE_API_BASE_URL in your hosting environment (for example, https://allergy-nutrition-portal.onrender.com).',
+      'VITE_API_BASE_URL is required in production builds. Configure VITE_API_BASE_URL in your hosting environment (for example, /api or https://allergy-nutrition-portal.onrender.com).',
     )
   }
 
@@ -40,29 +42,44 @@ const API_BASE = resolveApiBaseUrl(
 )
 
 let onUnauthorizedCallback = null
+// CSRF token is kept strictly in memory (never in localStorage).
+let inMemoryCsrfToken = null
 
 export function setUnauthorizedHandler(handler) {
   onUnauthorizedCallback = handler
 }
 
-export function getStoredToken() {
+export function clearLegacyStoredToken() {
   try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY)
-  } catch {
-    return null
-  }
-}
-
-export function setStoredToken(token) {
-  try {
-    if (token) {
-      window.localStorage.setItem(TOKEN_STORAGE_KEY, token)
-    } else {
-      window.localStorage.removeItem(TOKEN_STORAGE_KEY)
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
     }
   } catch {
     // Ignore storage errors (e.g., private mode restrictions)
   }
+}
+
+export function setCsrfToken(token) {
+  inMemoryCsrfToken = typeof token === 'string' && token.length > 0 ? token : null
+}
+
+export function getCsrfToken() {
+  if (inMemoryCsrfToken) return inMemoryCsrfToken
+  try {
+    if (typeof document !== 'undefined' && document.cookie) {
+      const prefix = `${CSRF_COOKIE_NAME}=`
+      const parts = document.cookie.split(';')
+      for (const raw of parts) {
+        const trimmed = raw.trim()
+        if (trimmed.startsWith(prefix)) {
+          return decodeURIComponent(trimmed.slice(prefix.length))
+        }
+      }
+    }
+  } catch {
+    // Ignore cookie read errors
+  }
+  return null
 }
 
 export class ApiError extends Error {
@@ -98,9 +115,10 @@ export async function apiRequest(path, options = {}) {
     headers = {},
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     baseUrl = API_BASE,
+    notifyUnauthorized = true,
   } = options
-  const token = auth ? getStoredToken() : null
 
+  const upperMethod = method.toUpperCase()
   const finalHeaders = { ...headers }
   let finalBody
 
@@ -111,8 +129,11 @@ export async function apiRequest(path, options = {}) {
     finalBody = JSON.stringify(body)
   }
 
-  if (token) {
-    finalHeaders.Authorization = `Bearer ${token}`
+  if (MUTATING_METHODS.has(upperMethod)) {
+    const csrf = getCsrfToken()
+    if (csrf && !finalHeaders['X-CSRF-Token']) {
+      finalHeaders['X-CSRF-Token'] = csrf
+    }
   }
 
   const controller = new AbortController()
@@ -122,9 +143,10 @@ export async function apiRequest(path, options = {}) {
   let response
   try {
     response = await fetch(normalizeRequestUrl(baseUrl, path), {
-      method,
+      method: upperMethod,
       headers: finalHeaders,
       body: finalBody,
+      credentials: 'include',
       signal: controller.signal,
     })
   } catch (err) {
@@ -162,7 +184,7 @@ export async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && auth && onUnauthorizedCallback) {
+    if (response.status === 401 && auth && notifyUnauthorized && onUnauthorizedCallback) {
       onUnauthorizedCallback()
     }
     const fallback =
@@ -176,25 +198,47 @@ export async function apiRequest(path, options = {}) {
 }
 
 export const api = {
-  // Auth
+  // Auth (HttpOnly cookie session + in-memory CSRF token)
   register: (data) => apiRequest('/auth/register', { method: 'POST', body: data, auth: false }),
-  login: (email, password) => {
+  login: async (email, password) => {
     const form = new URLSearchParams()
     form.set('username', email)
     form.set('password', password)
-    return apiRequest('/auth/login', {
+    const res = await apiRequest('/auth/login', {
       method: 'POST',
       formData: form,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       auth: false,
     })
+    if (res && res.csrf_token) {
+      setCsrfToken(res.csrf_token)
+    }
+    return res
+  },
+  getCsrf: async () => {
+    const res = await apiRequest('/auth/csrf', { auth: false, notifyUnauthorized: false })
+    if (res && res.csrf_token) {
+      setCsrfToken(res.csrf_token)
+    }
+    return res
+  },
+  logout: async () => {
+    try {
+      await apiRequest('/auth/logout', { method: 'POST', auth: false, notifyUnauthorized: false })
+    } finally {
+      setCsrfToken(null)
+      clearLegacyStoredToken()
+    }
   },
   me: () => apiRequest('/auth/me'),
 
-  // Profile
-  getProfile: () => apiRequest('/profile'),
+  // Profile, Audit, Export & Safe Deletion
+  getProfile: (options = {}) => apiRequest('/profile', options),
   updateProfile: (data) => apiRequest('/profile', { method: 'PUT', body: data }),
   getTargetsHistory: () => apiRequest('/profile/targets/history'),
+  getProfileAudit: () => apiRequest('/profile/audit'),
+  exportMyData: () => apiRequest('/profile/data-export'),
+  deleteAccount: (data) => apiRequest('/profile/delete-account', { method: 'POST', body: data }),
 
   // Allergies
   getAllergenVocabulary: () => apiRequest('/allergies/vocabulary', { auth: false }),
@@ -223,8 +267,11 @@ export const api = {
   getRecommendation: (id) => apiRequest(`/recommendations/${id}`),
   getPlanAudit: (id) => apiRequest(`/recommendations/${id}/audit`),
   generateRecommendation: (data) => apiRequest('/recommendations/generate', { method: 'POST', body: data }),
-  selectPlanOption: (id, selected_plan_index) =>
-    apiRequest(`/recommendations/${id}/select-option`, { method: 'POST', body: { selected_plan_index } }),
+  selectPlanOption: (id, selected_plan_index, expected_version) =>
+    apiRequest(`/recommendations/${id}/select-option`, {
+      method: 'POST',
+      body: expected_version !== undefined ? { selected_plan_index, expected_version } : { selected_plan_index },
+    }),
   replaceMeal: (id, data) => apiRequest(`/recommendations/${id}/replace`, { method: 'POST', body: data }),
   recheckDay: (data) => apiRequest('/recommendations/recheck-day', { method: 'POST', body: data }),
   submitPlan: (id) => apiRequest(`/recommendations/${id}/submit`, { method: 'POST' }),
@@ -240,9 +287,14 @@ export const api = {
     apiRequest(`/trainer/clients/${clientId}/targets`, { method: 'PUT', body: data }),
   getTrainerClientTargetsHistory: (clientId) =>
     apiRequest(`/trainer/clients/${clientId}/targets/history`),
+  getTrainerClientAudit: (clientId) =>
+    apiRequest(`/trainer/clients/${clientId}/audit`),
   getTrainerReviews: (status) =>
     apiRequest(status && status !== 'All' ? `/trainer/reviews?status=${encodeURIComponent(status)}` : '/trainer/reviews'),
-  reviewPlan: (planId, action, comment) =>
-    apiRequest(`/trainer/plans/${planId}/review`, { method: 'POST', body: { action, comment } }),
+  reviewPlan: (planId, action, comment, expected_version) =>
+    apiRequest(`/trainer/plans/${planId}/review`, {
+      method: 'POST',
+      body: expected_version !== undefined ? { action, comment, expected_version } : { action, comment },
+    }),
   getTrainerPlanAudit: (planId) => apiRequest(`/trainer/plans/${planId}/audit`),
 }

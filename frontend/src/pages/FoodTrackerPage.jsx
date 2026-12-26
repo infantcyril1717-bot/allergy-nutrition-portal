@@ -283,11 +283,15 @@ export function FoodTrackerPage({ onDataChange }) {
         </article>
       </section>
 
-      {totals.unverified_entries_count > 0 && (
+      {(totals.unverified_entries_count > 0 || totals.label_entries_count > 0) && (
         <div className="banner banner--info">
           <span>
-            {totals.unverified_entries_count} unverified entry/entries excluded from macro totals —
-            nutrition values are never invented for unidentified foods.
+            {totals.label_entries_count > 0
+              ? `${totals.label_entries_count} user-entered label entry/entries (${totals.label_kcal} kcal) are tracked separately from USDA-verified entries (${totals.usda_verified_kcal ?? totals.kcal} kcal). `
+              : ''}
+            {totals.unverified_entries_count > 0
+              ? `${totals.unverified_entries_count} unverified custom entry/entries excluded from totals — nutrition values are never invented.`
+              : ''}
           </span>
         </div>
       )}
@@ -523,9 +527,9 @@ export function FoodTrackerPage({ onDataChange }) {
                         <div className="form-hint">≈ {item.grams_equivalent} g</div>
                       )}
                     </td>
-                    <td>{item.nutrition_verified ? `${item.kcal} kcal` : '—'}</td>
+                    <td>{item.nutrition_verified || item.nutrition_source === 'manual_label' ? `${item.kcal} kcal` : '—'}</td>
                     <td>
-                      {item.nutrition_verified
+                      {item.nutrition_verified || item.nutrition_source === 'manual_label'
                         ? `${item.protein_g}g / ${item.carbs_g}g / ${item.fat_g}g`
                         : 'Not estimated'}
                     </td>
@@ -540,9 +544,9 @@ export function FoodTrackerPage({ onDataChange }) {
                         }`}
                       >
                         {item.nutrition_source === 'usda_sr_legacy_2018_04'
-                          ? `USDA FDC:${item.usda_fdc_id}`
+                          ? `USDA Verified (FDC:${item.usda_fdc_id})`
                           : item.nutrition_source === 'manual_label'
-                            ? 'Label'
+                            ? 'Label (Unverified)'
                             : 'Unverified'}
                       </span>
                     </td>

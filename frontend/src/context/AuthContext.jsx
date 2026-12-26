@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { api, getStoredToken, setStoredToken, setUnauthorizedHandler } from '../api/client'
+import { api, clearLegacyStoredToken, setCsrfToken, setUnauthorizedHandler } from '../api/client'
 
 const AuthContext = createContext(null)
 
@@ -9,19 +9,32 @@ export function AuthProvider({ children }) {
   const [initializing, setInitializing] = useState(true)
   const [sessionMessage, setSessionMessage] = useState('')
 
-  const logout = useCallback((message = '') => {
-    setStoredToken(null)
+  const clearLocalSession = useCallback((message = '') => {
+    setCsrfToken(null)
+    clearLegacyStoredToken()
     setUser(null)
     setProfile(null)
     setSessionMessage(message)
   }, [])
 
+  const logout = useCallback(
+    async (message = '') => {
+      try {
+        await api.logout()
+      } catch {
+        // Always clear client view state even if network call fails
+      }
+      clearLocalSession(message)
+    },
+    [clearLocalSession],
+  )
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      logout('Your session expired or became invalid. Please sign in again.')
+      clearLocalSession('Your session expired or became invalid. Please sign in again.')
     })
     return () => setUnauthorizedHandler(null)
-  }, [logout])
+  }, [clearLocalSession])
 
   const refreshProfile = useCallback(async () => {
     const data = await api.getProfile()
@@ -38,27 +51,23 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     let active = true
+    clearLegacyStoredToken()
     async function restoreSession() {
-      const token = getStoredToken()
-      if (!token) {
-        if (active) setInitializing(false)
-        return
-      }
       try {
-        const data = await api.getProfile()
-        if (active) {
-          setProfile(data)
-          setUser({
-            id: data.id,
-            name: data.name,
-            email: data.email,
-            role: data.role,
-            is_active: data.is_active,
-          })
-        }
+        const data = await api.getProfile({ notifyUnauthorized: false })
+        if (!active) return
+        setProfile(data)
+        setUser({
+          id: data.id,
+          name: data.name,
+          email: data.email,
+          role: data.role,
+          is_active: data.is_active,
+        })
+        await api.getCsrf().catch(() => {})
       } catch {
         if (active) {
-          setStoredToken(null)
+          setCsrfToken(null)
           setUser(null)
           setProfile(null)
         }
@@ -72,18 +81,14 @@ export function AuthProvider({ children }) {
     }
   }, [])
 
-  const login = useCallback(
-    async (email, password) => {
-      setSessionMessage('')
-      const res = await api.login(email, password)
-      setStoredToken(res.access_token)
-      setUser(res.user)
-      const full = await api.getProfile()
-      setProfile(full)
-      return full
-    },
-    [],
-  )
+  const login = useCallback(async (email, password) => {
+    setSessionMessage('')
+    const res = await api.login(email, password)
+    setUser(res.user)
+    const full = await api.getProfile()
+    setProfile(full)
+    return full
+  }, [])
 
   const register = useCallback(async (name, email, password) => {
     setSessionMessage('')

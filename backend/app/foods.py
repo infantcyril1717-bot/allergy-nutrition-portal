@@ -102,15 +102,34 @@ def get_engine_catalogue(
             "nutrients": eligible[mid]["display"]["nutrients"] if is_eligible else None,
         })
 
+    total_usda = get_usda_food_count()
+    eligible_count = sum(1 for m in meals if m["eligible"])
     return {
         "version": cat["version"],
-        "total_usda_foods": get_usda_food_count(),
+        "total_usda_foods": total_usda,
         "screened_for_diet": diet,
         "screened_for_allergies": allergy_keys,
+        "coverage": {
+            "daily_logging_dataset": {
+                "name": "USDA-SR-Legacy-2018-04",
+                "count": total_usda,
+                "recommendation_eligible": False,
+                "purpose": "Daily food logging and macro calculation only (not allergen-verified or used directly by the meal planner).",
+            },
+            "recommendation_engine": {
+                "mapped_ingredients_count": len(ingredients),
+                "meal_templates_count": len(meals),
+                "eligible_templates_count": eligible_count,
+                "blocked_templates_count": len(meals) - eligible_count,
+                "recommendation_eligible": True,
+                "purpose": "Curated fixed catalogue screened for diet and declared allergies before generating draft meal plans.",
+            },
+        },
         "ingredients": ingredients,
         "meals": meals,
         "note": (
-            "Ingredient nutrition comes from USDA FoodData Central SR Legacy (April 2018). "
+            "Daily food logging uses all 7,793 offline USDA FoodData Central SR Legacy (April 2018) entries. "
+            "AI/ML meal planning only uses the 19 mapped ingredients and 17 fixed meal templates. "
             "Identity-only records flag known allergens (contains) and mark all other allergen "
             "states as unknown — never as verified allergen-free."
         ),
